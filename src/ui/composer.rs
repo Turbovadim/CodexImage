@@ -870,33 +870,28 @@ impl AppView {
     }
 
     pub(super) fn render_gallery_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.board
-            .as_ref()?
-            .nodes
-            .iter()
-            .any(|node| !node.images.is_empty())
-            .then(|| {
-                chip("gallery-button", Icon::Gallery, "Gallery", true)
-                    .accessibility_id("codex-image.gallery.open")
-                    .aria_label("Open image gallery")
-                    .aria_keyshortcuts("G")
-                    .absolute()
-                    .top(px(14.))
-                    .right(px(18.))
-                    .h(px(36.))
-                    .px(px(12.))
-                    .rounded_xl()
-                    .bg(theme::raised().opacity(0.96))
-                    .occlude()
-                    .tooltip(tip_with_shortcut(
-                        "Browse every image on this board",
-                        Some("G"),
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_gallery(&ToggleGallery, window, cx)
-                    }))
-                    .into_any_element()
-            })
+        (self.canvas_scene.image_count > 0).then(|| {
+            chip("gallery-button", Icon::Gallery, "Gallery", true)
+                .accessibility_id("codex-image.gallery.open")
+                .aria_label("Open image gallery")
+                .aria_keyshortcuts("G")
+                .absolute()
+                .top(px(14.))
+                .right(px(18.))
+                .h(px(36.))
+                .px(px(12.))
+                .rounded_xl()
+                .bg(theme::raised().opacity(0.96))
+                .occlude()
+                .tooltip(tip_with_shortcut(
+                    "Browse every image on this board",
+                    Some("G"),
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_gallery(&ToggleGallery, window, cx)
+                }))
+                .into_any_element()
+        })
     }
 }
 

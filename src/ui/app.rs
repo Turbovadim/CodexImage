@@ -1,11 +1,9 @@
 //! The application window: board state, overlays, input handling, and the
 //! element tree that hosts the painted canvas.
 
-use super::canvas::CanvasConnector;
-use super::canvas_view::{CameraGlide, DragState, MinimapScene};
+use super::canvas_view::{CameraGlide, CanvasScene, DragState, MinimapScene};
 use super::card::{
-    CanvasImageAsset, CanvasNode, PROMPT_WRAP_COLUMNS, card_height, card_height_from_metadata,
-    output_layout, wrap_prompt,
+    CanvasImageAsset, CanvasNode, PROMPT_WRAP_COLUMNS, card_height, output_layout, wrap_prompt,
 };
 use super::composer::ComposerTarget;
 use super::image_cache::{
@@ -16,10 +14,10 @@ use super::input::TextInput;
 use super::keymap::{Escape, Generate, Quit, bind_keys, configure_menus};
 use super::lightbox::Lightbox;
 use super::overlays::{BoardRow, GalleryRow, Toast};
+use super::settings_panel::StorageStatus;
 use super::theme;
 use crate::APP_NAME;
 use crate::generation::{CodexModel, GenerationEngine};
-use crate::layout::{Position, compute_layout};
 use crate::model::{Board, BoardNode, ChatMessage};
 use crate::storage::{
     RepositoryEvent, create_thumbnail, sprite_thumbnail_path_for, thumbnail_path_for,
@@ -189,10 +187,8 @@ pub(super) struct AppView {
     pub(super) toast: Option<Toast>,
     pub(super) toast_serial: u64,
     pub(super) toast_task: Option<Task<()>>,
-    pub(super) layout: HashMap<String, Position>,
-    pub(super) heights: HashMap<String, f32>,
+    pub(super) canvas_scene: Arc<CanvasScene>,
     pub(super) canvas_nodes: Arc<Vec<Arc<CanvasNode>>>,
-    pub(super) canvas_connectors: Arc<Vec<CanvasConnector>>,
     pub(super) minimap_scene: Option<MinimapScene>,
     /// Rows for whichever overlay is open. Building them walks every node of
     /// every board, so they are derived when the data changes rather than on
@@ -207,6 +203,7 @@ pub(super) struct AppView {
     /// settings open. Empty until the first answer arrives.
     pub(super) codex_models: Arc<Vec<CodexModel>>,
     pub(super) codex_models_task: Option<Task<()>>,
+    pub(super) storage: StorageStatus,
     pub(super) image_cache: Entity<DecodedImageCache>,
     pub(super) sprite_cache: Entity<CardSpriteCache>,
     pub(super) gallery_list_state: ListState,
@@ -215,7 +212,6 @@ pub(super) struct AppView {
     pub(super) image_assets: HashMap<String, ImageAsset>,
     pending_image_jobs: HashSet<String>,
     image_metadata_tasks: Vec<Task<()>>,
-    pub(super) transient_positions: HashMap<String, Position>,
     pub(super) camera_x: f32,
     pub(super) camera_y: f32,
     pub(super) zoom: f32,
@@ -292,64 +288,68 @@ pub fn run() -> Result<()> {
             .detach();
 
             let bounds = Bounds::centered(None, size(px(1500.), px(950.)), cx);
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(900.), px(600.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(APP_NAME.into()),
-                            appears_transparent: cfg!(target_os = "macos"),
-                            traffic_light_position: cfg!(target_os = "macos")
-                                .then(|| point(px(14.), px(14.))),
-                        }),
-                        ..Default::default()
-                    },
-                    {
-                        let engine = engine.clone();
-                        let receiver = receiver.clone();
-                        let window_state_path = window_state_path.clone();
-                        move |window, cx| {
-                            if let Ok(state) = std::fs::read(&window_state_path) {
-                                window.restore_native_window_state(&state);
-                            }
-                            let view = cx.new(|cx| AppView::new(engine, receiver, window, cx));
-                            window.focus(&view.focus_handle(cx), cx);
-                            window.on_window_should_close(cx, {
-                                let weak = view.downgrade();
-                                let window_state_path = window_state_path.clone();
-                                move |window, cx| {
-                                    let close = weak
-                                        .update(cx, |view, cx| {
-                                            if view.engine.active_count() > 0 {
-                                                view.overlay = Overlay::QuitConfirm;
-                                                cx.notify();
-                                                false
-                                            } else {
-                                                true
-                                            }
-                                        })
-                                        .unwrap_or(true);
-                                    if close {
-                                        save_window_state(window, &window_state_path);
-                                    }
-                                    close
-                                }
-                            });
-                            view
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(900.), px(600.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(APP_NAME.into()),
+                        appears_transparent: cfg!(target_os = "macos"),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then(|| point(px(14.), px(14.))),
+                    }),
+                    ..Default::default()
+                },
+                {
+                    let engine = engine.clone();
+                    let receiver = receiver.clone();
+                    let window_state_path = window_state_path.clone();
+                    move |window, cx| {
+                        if let Ok(state) = std::fs::read(&window_state_path) {
+                            window.restore_native_window_state(&state);
                         }
-                    },
-                )
-                .expect("failed to open CodexImage window");
-            cx.on_app_quit(move |cx| {
-                // Fails harmlessly when the window already closed and saved itself.
-                let _ = window.update(cx, |_, window, _| {
-                    save_window_state(window, &window_state_path);
+                        let view = cx.new(|cx| AppView::new(engine, receiver, window, cx));
+                        window.focus(&view.focus_handle(cx), cx);
+                        window.on_window_should_close(cx, {
+                            let weak = view.downgrade();
+                            let window_state_path = window_state_path.clone();
+                            move |window, cx| {
+                                let close = weak
+                                    .update(cx, |view, cx| {
+                                        if view.engine.active_count() > 0 {
+                                            view.overlay = Overlay::QuitConfirm;
+                                            cx.notify();
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .unwrap_or(true);
+                                if close {
+                                    save_window_state(window, &window_state_path);
+                                }
+                                close
+                            }
+                        });
+                        view
+                    }
+                },
+            );
+            cx.spawn(async move |cx| {
+                let window = opening.await.expect("failed to open CodexImage window");
+                cx.update(move |cx| {
+                    cx.on_app_quit(move |cx| {
+                        // Fails harmlessly when the window already closed and saved itself.
+                        let _ = window.update(cx, |_, window, _| {
+                            save_window_state(window, &window_state_path);
+                        });
+                        async {}
+                    })
+                    .detach();
+                    cx.activate(true);
                 });
-                async {}
             })
             .detach();
-            cx.activate(true);
         });
     Ok(())
 }
@@ -432,10 +432,8 @@ impl AppView {
             toast: None,
             toast_serial: 0,
             toast_task: None,
-            layout: HashMap::new(),
-            heights: HashMap::new(),
+            canvas_scene: Arc::default(),
             canvas_nodes: Arc::new(Vec::new()),
-            canvas_connectors: Arc::new(Vec::new()),
             minimap_scene: None,
             board_rows: Arc::new(Vec::new()),
             board_rows_task: None,
@@ -443,6 +441,7 @@ impl AppView {
             chat_rows: Arc::new(Vec::new()),
             codex_models: Arc::new(Vec::new()),
             codex_models_task: None,
+            storage: StorageStatus::Idle,
             image_cache,
             sprite_cache,
             gallery_list_state,
@@ -451,7 +450,6 @@ impl AppView {
             image_assets: HashMap::new(),
             pending_image_jobs: HashSet::new(),
             image_metadata_tasks: Vec::new(),
-            transient_positions: HashMap::new(),
             camera_x: 80.,
             camera_y: 90.,
             zoom: 1.,
@@ -612,79 +610,50 @@ impl AppView {
     /// are all unchanged are carried over wholesale, so a single finished
     /// generation does not re-wrap every prompt or re-encode every sprite.
     pub(super) fn refresh_layout(&mut self, cx: &mut Context<Self>) {
-        let previous = std::mem::take(&mut self.canvas_nodes);
-        let cached: HashMap<&str, &Arc<CanvasNode>> = previous
+        let nodes = self
+            .board
+            .as_ref()
+            .map_or(&[][..], |board| board.nodes.as_slice());
+        let cards: Vec<_> = nodes
             .iter()
-            .map(|canvas_node| (canvas_node.node.id.as_str(), canvas_node))
-            .collect();
-        if let Some(board) = &self.board {
-            // Keep transient derivation index-aligned with the board.
-            let mut derived = Vec::with_capacity(board.nodes.len());
-            let mut heights = HashMap::with_capacity(board.nodes.len());
-            for node in &board.nodes {
-                let previous_with_same_prompt = cached
-                    .get(node.id.as_str())
-                    .copied()
-                    .filter(|previous| previous.node.prompt == node.prompt);
-                let prompt_lines = previous_with_same_prompt.is_none().then(|| {
-                    wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS)
+            .map(|node| {
+                let previous = self
+                    .canvas_scene
+                    .by_id
+                    .get(&node.id)
+                    .map(|&i| &self.canvas_nodes[i]);
+                let expanded = self.expanded_prompts.contains(&node.id);
+                let output_layout = output_layout(node, &self.image_ratios);
+                if let Some(card) = previous
+                    && card.expanded == expanded
+                    && card.output_layout == output_layout
+                    && card.node == *node
+                    && self.canvas_node_assets_are_current(card)
+                {
+                    return Arc::clone(card);
+                }
+                let prompt_lines = match previous {
+                    Some(card) if card.node.prompt == node.prompt => card.prompt_lines.clone(),
+                    _ => wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS)
                         .into_iter()
                         .map(SharedString::from)
-                        .collect::<Vec<_>>()
-                });
-                let prompt_line_count = prompt_lines.as_ref().map_or_else(
-                    || previous_with_same_prompt.map_or(1, |previous| previous.prompt_lines.len()),
-                    Vec::len,
-                );
-                let output_layout = output_layout(node, &self.image_ratios);
-                let height = card_height_from_metadata(
+                        .collect(),
+                };
+                Arc::new(CanvasNode::build(
                     node,
-                    self.expanded_prompts.contains(&node.id),
-                    prompt_line_count,
-                    output_layout.height(),
-                );
-                heights.insert(node.id.clone(), height);
-                derived.push((prompt_lines, output_layout));
-            }
-            let layout = compute_layout(&board.nodes, &heights);
-            let canvas_nodes = board
-                .nodes
-                .iter()
-                .zip(derived)
-                .map(|(node, (prompt_lines, output_layout))| {
-                    let expanded = self.expanded_prompts.contains(&node.id);
-                    if let Some(reusable) = cached.get(node.id.as_str()).filter(|previous| {
-                        previous.expanded == expanded
-                            && previous.output_layout == output_layout
-                            && previous.node == *node
-                            && self.canvas_node_assets_are_current(previous)
-                    }) {
-                        return Arc::clone(reusable);
-                    }
-                    let prompt_lines = prompt_lines.unwrap_or_else(|| {
-                        cached
-                            .get(node.id.as_str())
-                            .map(|previous| previous.prompt_lines.clone())
-                            .unwrap_or_default()
-                    });
-                    Arc::new(CanvasNode::build(
-                        node,
-                        prompt_lines,
-                        output_layout,
-                        expanded,
-                        |url| self.canvas_image_asset(url),
-                    ))
-                })
-                .collect();
-            self.canvas_nodes = Arc::new(canvas_nodes);
-            self.heights = heights;
-            self.layout = layout;
-        } else {
-            self.layout.clear();
-            self.heights.clear();
-            self.canvas_nodes = Arc::new(Vec::new());
+                    prompt_lines,
+                    output_layout,
+                    expanded,
+                    |url| self.canvas_image_asset(url),
+                ))
+            })
+            .collect();
+        self.canvas_scene = Arc::new(CanvasScene::new(nodes, &cards));
+        self.canvas_nodes = Arc::new(cards);
+        self.minimap_scene = MinimapScene::new(&self.canvas_scene);
+        if let Overlay::Lightbox(lightbox) = &mut self.overlay {
+            lightbox.neighbors.take();
         }
-        self.refresh_canvas_scene();
         self.refresh_overlay_data(cx);
     }
 
@@ -695,9 +664,7 @@ impl AppView {
         self.board_rows_task.take();
         if let Overlay::Chat(node_id) = &self.overlay {
             let messages = self
-                .board
-                .as_ref()
-                .and_then(|board| board.nodes.iter().find(|node| node.id == *node_id))
+                .node(node_id)
                 .map(|node| node.chat.clone())
                 .unwrap_or_default();
             self.chat_rows = Arc::new(messages);
@@ -764,13 +731,7 @@ impl AppView {
         // Borrow the board's URLs while reconciling instead of cloning every
         // string into a temporary set on each repository update.
         let mut seen: HashSet<&str> = HashSet::new();
-        for url in board.nodes.iter().flat_map(|node| {
-            node.images
-                .iter()
-                .chain(&node.attempts)
-                .chain(&node.attachments)
-                .chain(&node.source_images)
-        }) {
+        for url in board.nodes.iter().flat_map(BoardNode::image_urls) {
             if !seen.insert(url.as_str()) {
                 continue;
             }
@@ -912,44 +873,23 @@ impl AppView {
     /// sprite arrivals do not affect card heights or tree placement, so a full
     /// layout/minimap/connector pass here only multiplied startup work.
     fn refresh_canvas_assets(&mut self, cx: &mut Context<Self>) {
-        let Some(board) = &self.board else { return };
-        let previous = std::mem::take(&mut self.canvas_nodes);
-        let cached: HashMap<&str, &Arc<CanvasNode>> = previous
+        let cards = self
+            .canvas_nodes
             .iter()
-            .map(|canvas_node| (canvas_node.node.id.as_str(), canvas_node))
-            .collect();
-        let canvas_nodes = board
-            .nodes
-            .iter()
-            .map(|node| {
-                let previous = cached.get(node.id.as_str()).copied();
-                if let Some(previous) = previous
-                    && self.canvas_node_assets_are_current(previous)
-                {
-                    return Arc::clone(previous);
+            .map(|card| {
+                if self.canvas_node_assets_are_current(card) {
+                    return Arc::clone(card);
                 }
-                let prompt_lines = previous
-                    .filter(|previous| previous.node.prompt == node.prompt)
-                    .map(|previous| previous.prompt_lines.clone())
-                    .unwrap_or_else(|| {
-                        wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS)
-                            .into_iter()
-                            .map(SharedString::from)
-                            .collect()
-                    });
-                let output_layout = previous
-                    .map(|previous| previous.output_layout.clone())
-                    .unwrap_or_else(|| output_layout(node, &self.image_ratios));
                 Arc::new(CanvasNode::build(
-                    node,
-                    prompt_lines,
-                    output_layout,
-                    self.expanded_prompts.contains(&node.id),
+                    &card.node,
+                    card.prompt_lines.clone(),
+                    card.output_layout.clone(),
+                    card.expanded,
                     |url| self.canvas_image_asset(url),
                 ))
             })
             .collect();
-        self.canvas_nodes = Arc::new(canvas_nodes);
+        self.canvas_nodes = Arc::new(cards);
         self.refresh_overlay_data(cx);
     }
 
@@ -976,20 +916,17 @@ impl AppView {
     }
 
     pub(super) fn card_height(&self, node: &BoardNode) -> f32 {
-        self.heights.get(&node.id).copied().unwrap_or_else(|| {
-            card_height(
-                node,
-                self.expanded_prompts.contains(&node.id),
-                &self.image_ratios,
-            )
-        })
-    }
-
-    pub(super) fn current_position(&self, id: &str) -> Option<Position> {
-        self.transient_positions
-            .get(id)
-            .copied()
-            .or_else(|| self.layout.get(id).copied())
+        self.canvas_scene
+            .by_id
+            .get(&node.id)
+            .map(|&i| self.canvas_nodes[i].scene.height)
+            .unwrap_or_else(|| {
+                card_height(
+                    node,
+                    self.expanded_prompts.contains(&node.id),
+                    &self.image_ratios,
+                )
+            })
     }
 
     pub(super) fn board_id(&self) -> Result<&str> {
@@ -1014,7 +951,7 @@ impl AppView {
         self.overlay = Overlay::None;
         self.targets.clear();
         self.expanded_prompts.clear();
-        self.transient_positions.clear();
+        self.drag = None;
         self.camera_x = 80.;
         self.camera_y = 90.;
         self.zoom = 1.;
@@ -1079,7 +1016,10 @@ impl AppView {
     }
 
     pub(super) fn node(&self, id: &str) -> Option<&BoardNode> {
-        self.board.as_ref()?.nodes.iter().find(|node| node.id == id)
+        self.board
+            .as_ref()?
+            .nodes
+            .get(*self.canvas_scene.by_id.get(id)?)
     }
 
     pub(super) fn display_image_path(&self, url: &str, high_res: bool) -> PathBuf {

@@ -280,7 +280,7 @@ impl ConnectorStyle {
 /// Connectors are axis-aligned, so each dash is a plain quad: no tessellation
 /// and no separate path render pass.
 pub fn paint_connectors(
-    edges: &[CanvasConnector],
+    edges: impl Iterator<Item = CanvasConnector>,
     camera_x: f32,
     camera_y: f32,
     zoom: f32,
@@ -288,9 +288,6 @@ pub fn paint_connectors(
     viewport_height: f32,
     window: &mut Window,
 ) {
-    if edges.is_empty() {
-        return;
-    }
     let style = ConnectorStyle::for_zoom(zoom);
     let parent_color = theme::line();
     let merged_color = theme::accent().opacity(0.6);

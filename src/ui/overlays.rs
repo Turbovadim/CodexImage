@@ -11,6 +11,7 @@ use super::format::{format_date, format_tokens, node_depths, status_label, time_
 use super::icons::{Icon, icon};
 use super::input::TextInputMode;
 use super::keymap::{AddAttachment, Generate, OpenBoards, ToggleGallery, platform_shortcut};
+use super::settings_panel::StorageStatus;
 use super::theme;
 use super::tooltip::{tip, tip_with_shortcut};
 use crate::model::{AttachmentEdit, BoardSummary, MAX_ATTACHMENTS};
@@ -295,6 +296,9 @@ impl AppView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.storage, StorageStatus::Moving) {
+            self.storage = StorageStatus::Idle;
+        }
         if let Overlay::EditNode(edit) = std::mem::replace(&mut self.overlay, Overlay::None) {
             self.discard_pending_files(edit.added);
         }
@@ -703,9 +707,7 @@ impl AppView {
 
     pub(super) fn render_gallery(&self, cx: &mut Context<Self>) -> AnyElement {
         let board = self.board.as_ref();
-        let image_count: usize = board
-            .map(|board| board.nodes.iter().map(|node| node.images.len()).sum())
-            .unwrap_or(0);
+        let image_count = self.canvas_scene.image_count;
         let node_count = board.map(|board| board.nodes.len()).unwrap_or(0);
         let rows = self.gallery_rows.clone();
         let view = cx.weak_entity();

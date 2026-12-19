@@ -1,5 +1,4 @@
-//! The settings overlay: which model this app asks Codex for, how hard it
-//! thinks, and how much of a card's chain travels with a generation.
+//! Generation settings and on-demand cleanup of unused board images.
 
 use super::app::{AppView, Overlay};
 use super::dialog::{
@@ -11,13 +10,34 @@ use super::theme;
 use super::tooltip::tip;
 use crate::generation::CodexModel;
 use crate::settings::{MAX_LINEAGE_REFS, SettingsData};
+use crate::storage::UnusedImages;
 use gpui::{
-    AnyElement, Context, Div, Focusable, Role, SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, Focusable, PromptLevel, Role, SharedString, Stateful, Window, div,
+    prelude::*, px,
 };
 use std::sync::Arc;
 
 const LABEL_WIDTH: f32 = 132.;
 const MODEL_ROW_HEIGHT: f32 = 30.;
+
+pub(super) enum StorageStatus {
+    Idle,
+    Scanning { _task: gpui::Task<()> },
+    Ready(Arc<UnusedImages>),
+    Moving,
+    Moved(u64),
+    Failed(String),
+}
+
+fn storage_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GiB", bytes as f64 / (1 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
+    } else {
+        format!("{} KiB", bytes.div_ceil(1024))
+    }
+}
 
 /// One setting: its name on the left, explained by a tooltip, and its control.
 fn row(label: &'static str, explanation: &'static str, control: impl IntoElement) -> Div {
@@ -102,7 +122,135 @@ impl AppView {
             window.focus(&self.modal_input.focus_handle(cx), cx);
         }
         self.refresh_codex_models(cx);
+        self.scan_storage(cx);
         cx.notify();
+    }
+
+    fn scan_storage(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.storage, StorageStatus::Moving) {
+            return;
+        }
+        let repository = self.engine.repository();
+        // A selected branch input can outlive a retry of the parent card.
+        let drafts: Vec<_> = self
+            .targets
+            .iter()
+            .filter_map(|target| target.source_image.clone())
+            .chain(self.attachments.iter().filter_map(|path| {
+                let relative = path.strip_prefix(&repository.paths().images).ok()?;
+                Some(format!("/images/{}", relative.to_str()?.replace('\\', "/")))
+            }))
+            .collect();
+        let task = cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_spawn(async move { repository.unused_images(&drafts) })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.storage = match result {
+                    _ if !matches!(view.overlay, Overlay::Settings) => StorageStatus::Idle,
+                    Ok(images) => StorageStatus::Ready(Arc::new(images)),
+                    Err(error) => StorageStatus::Failed(error.to_string()),
+                };
+                cx.notify();
+            });
+        });
+        self.storage = StorageStatus::Scanning { _task: task };
+    }
+
+    fn confirm_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A running job can still be reading an older snapshot of the board.
+        if self.submission_pending || self.engine.is_busy() {
+            self.show_toast(
+                "Wait for generations and chats to finish before cleanup.".into(),
+                false,
+                None,
+                cx,
+            );
+            return;
+        }
+        let StorageStatus::Ready(images) = &self.storage else {
+            return;
+        };
+        let preview = Arc::clone(images);
+        let repository = self.engine.repository();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Move {} of unused images to Trash?", storage_size(preview.bytes)),
+            Some("This includes discarded generations, attachments and thumbnails across all boards. Review the folder in Trash before deleting it to free space."),
+            &["Cancel", "Move to Trash"],
+            cx,
+        );
+        cx.spawn(async move |weak, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let confirmed = weak.update(cx, |view, cx| {
+                let StorageStatus::Ready(current) = &view.storage else {
+                    return false;
+                };
+                if !matches!(view.overlay, Overlay::Settings) || !Arc::ptr_eq(current, &preview) {
+                    return false;
+                }
+                view.storage = StorageStatus::Moving;
+                cx.notify();
+                true
+            });
+            if !matches!(confirmed, Ok(true)) {
+                return;
+            }
+            let result = cx
+                .background_spawn(async move { repository.trash_unused_images(&preview) })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.storage = match result {
+                    Ok(bytes) => StorageStatus::Moved(bytes),
+                    Err(error) => {
+                        view.show_error(&error, cx);
+                        StorageStatus::Failed(error.to_string())
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn storage_control(&self, cx: &mut Context<Self>) -> Div {
+        let control = div()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_sm()
+            .text_color(theme::dim());
+        let text = match &self.storage {
+            StorageStatus::Idle | StorageStatus::Scanning { .. } => "Checking…".to_owned(),
+            StorageStatus::Ready(images) if images.bytes > 0 => {
+                let size = storage_size(images.bytes);
+                return control.child(size.clone()).child(
+                    button("trash-images", "Move to Trash…", ButtonKind::Secondary)
+                        .aria_label(format!("Move {size} of unused images to Trash"))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|style| style.border_color(theme::accent()))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_cleanup(window, cx)),
+                        ),
+                );
+            }
+            StorageStatus::Ready(_) | StorageStatus::Moved(0) => "None found".to_owned(),
+            StorageStatus::Moving => "Moving to Trash…".to_owned(),
+            StorageStatus::Moved(bytes) => format!("Moved {} to Trash", storage_size(*bytes)),
+            StorageStatus::Failed(error) => {
+                return control.text_color(theme::danger()).child(
+                    div()
+                        .id("storage-error")
+                        .tooltip(tip(error.clone()))
+                        .child("Cleanup unavailable"),
+                );
+            }
+        };
+        control.child(text)
     }
 
     /// Asks Codex for its models in the background. A refresh already in
@@ -277,6 +425,11 @@ impl AppView {
                         "Chain references",
                         "Earlier images from a card's own chain, sent along as identity reference",
                         references,
+                    ))
+                    .child(row(
+                        "Unused images",
+                        "Discarded images and thumbnails across all boards. Images available to undo are kept.",
+                        self.storage_control(cx),
                     )),
             )
             .child(
@@ -320,7 +473,7 @@ impl AppView {
         }
         // The list scrolls rather than pushing the dialog past a short window.
         let max_height =
-            (f32::from(window.viewport_size().height) - 330.).max(4. * MODEL_ROW_HEIGHT);
+            (f32::from(window.viewport_size().height) - 374.).max(4. * MODEL_ROW_HEIGHT);
         let default_model = self
             .codex_models
             .iter()
@@ -375,5 +528,61 @@ impl AppView {
             ));
         }
         choices.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generation::GenerationEngine;
+    use crate::storage::{DataPaths, Repository};
+    use gpui::TestAppContext;
+    use std::fs;
+
+    #[gpui::test]
+    async fn cleanup_preview_excludes_the_draft_and_waits_for_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(
+            directory.path().join("data"),
+            directory.path().join("generated"),
+        );
+        let (events, receiver) = async_channel::unbounded();
+        let repository = Repository::open_at(paths, events).unwrap();
+        let board = repository.create_board().unwrap();
+        repository.flush();
+        let images = repository.paths().images.join(board.id);
+        fs::create_dir(&images).unwrap();
+        let draft = images.join("1700000000000-01234567-draft.png");
+        let unused = images.join("1700000000000-01234567-unused.png");
+        fs::write(&draft, [0; 2048]).unwrap();
+        fs::write(&unused, [0; 1024]).unwrap();
+        let handle = cx.add_window(move |window, cx| {
+            AppView::new(GenerationEngine::new(repository), receiver, window, cx)
+        });
+        handle
+            .update(cx, |view, window, cx| {
+                view.attachments.push(draft);
+                view.open_settings(window, cx);
+            })
+            .unwrap();
+        cx.condition(&handle.entity(cx).unwrap(), |view, _| {
+            matches!(view.storage, StorageStatus::Ready(_))
+        })
+        .await;
+        handle
+            .update(cx, |view, window, cx| view.confirm_cleanup(window, cx))
+            .unwrap();
+        assert!(cx.pending_prompt().unwrap().0.contains("1 KiB"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(unused.exists());
+        handle
+            .update(cx, |view, _, _| {
+                assert!(matches!(view.storage, StorageStatus::Ready(_)))
+            })
+            .unwrap();
     }
 }

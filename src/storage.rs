@@ -1,4 +1,7 @@
+mod unused;
 mod writer;
+
+pub(crate) use unused::UnusedImages;
 
 use crate::model::{
     AttachmentEdit, Board, BoardNode, BoardSummary, ChatMessage, ChatRole, MAX_ATTACHMENT_BYTES,
@@ -143,15 +146,7 @@ impl Repository {
             let referenced: HashSet<&str> = board
                 .nodes
                 .iter()
-                .flat_map(|node| {
-                    [
-                        &node.images,
-                        &node.attempts,
-                        &node.attachments,
-                        &node.source_images,
-                    ]
-                })
-                .flatten()
+                .flat_map(BoardNode::image_urls)
                 .map(String::as_str)
                 .collect();
             let sizes = board.image_sizes.len();
@@ -420,7 +415,7 @@ impl Repository {
         aspect: Option<String>,
         attachments: Option<AttachmentEdit>,
     ) -> Result<BoardNode> {
-        // Removed references stay on disk: duplicated cards share their files.
+        // Storage cleanup checks references across cards before moving files.
         let attachments = attachments
             .map(|edit| {
                 if edit.keep.len() + edit.add.len() > MAX_ATTACHMENTS {
@@ -714,15 +709,7 @@ impl Repository {
                     board
                         .nodes
                         .iter()
-                        .flat_map(|node| {
-                            [
-                                &node.images,
-                                &node.attempts,
-                                &node.attachments,
-                                &node.source_images,
-                            ]
-                        })
-                        .flatten()
+                        .flat_map(BoardNode::image_urls)
                         .filter_map(|url| self.image_path(&board.id, url))
                 })
                 .collect()
@@ -1369,6 +1356,112 @@ mod tests {
                 .format(),
             Some(ImageFormat::Png)
         );
+    }
+
+    #[test]
+    fn cleanup_preserves_shared_inputs_attempts_and_undo_until_expiry() {
+        let directory = TempDir::new().unwrap();
+        let (repository, _) = repository(&directory);
+        let id = repository.create_board().unwrap().id;
+        let images = repository.paths.images.join(&id);
+        fs::create_dir(&images).unwrap();
+        let store = |name: &str| {
+            let name = format!("1700000000000-01234567-{name}.png");
+            for prefix in ["", "s_", "t_"] {
+                fs::write(images.join(format!("{prefix}{name}")), [1]).unwrap();
+            }
+            format!("/images/{id}/{name}")
+        };
+        let mut kept = node("kept", None);
+        kept.images.push(store("result"));
+        kept.attempts.push(store("attempt"));
+        kept.source_images.push(store("source"));
+        kept.attachments.push(store("shared"));
+        let mut removed = node("removed", None);
+        removed.attachments = kept.attachments.clone();
+        removed.images.push(store("discarded"));
+        board_mut(&mut repository.inner.write(), &id).unwrap().nodes = vec![kept, removed];
+        let (_, undo) = repository.delete_subtree(&id, "removed").unwrap();
+        repository.flush();
+        assert_eq!(repository.unused_images(&[]).unwrap().bytes, 0);
+
+        repository
+            .inner
+            .write()
+            .trash
+            .get_mut(&undo)
+            .unwrap()
+            .expires_at = std::time::Instant::now();
+        let preview = repository.unused_images(&[]).unwrap();
+        assert_eq!(preview.bytes, 3);
+        store("after-preview");
+        let (folder, moved) = repository.stage_unused_images(&preview).unwrap().unwrap();
+        assert_eq!(moved, 3);
+        for prefix in ["", "s_", "t_"] {
+            let name = format!("{prefix}1700000000000-01234567-discarded.png");
+            assert!(folder.join("images").join(&id).join(&name).is_file());
+            assert!(!images.join(name).exists());
+        }
+        assert_eq!(repository.unused_images(&[]).unwrap().bytes, 3);
+    }
+
+    #[test]
+    fn cleanup_rechecks_disk_and_open_boards_and_skips_unmanaged_files() {
+        let directory = TempDir::new().unwrap();
+        let (repository, _) = repository(&directory);
+        let id = repository.create_board().unwrap().id;
+        let images = repository.paths.images.join(&id);
+        fs::create_dir(&images).unwrap();
+        let saved = "1700000000000-01234567-saved.png";
+        let restored = "1700000000000-01234567-restored.png";
+        let changed = "1700000000000-01234567-changed.png";
+        let legacy = "mr9xyn0i-old.png";
+        for name in [
+            saved,
+            restored,
+            changed,
+            legacy,
+            "t_mr9xyn0i-old.png",
+            "t_o_mr9xyn0i-old.png",
+            "photo.png",
+            "mountain-trip.png",
+        ] {
+            fs::write(images.join(name), [1]).unwrap();
+        }
+        fs::write(
+            images.join(super::fresh_image_name(Path::new("upload.png"))),
+            [1],
+        )
+        .unwrap();
+        fs::write(
+            repository.paths.root.join("chats.json"),
+            format!(r#"[{{"messages":[{{"images":["/images/{id}/{legacy}"]}}]}}]"#),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            images.join(saved),
+            images.join("1700000000000-12345678-link.png"),
+        )
+        .unwrap();
+        let mut card = node("one", None);
+        card.images.push(format!("/images/{id}/{saved}"));
+        board_mut(&mut repository.inner.write(), &id)
+            .unwrap()
+            .nodes
+            .push(card);
+        repository.flush();
+        // Model a change in memory that hasn't been persisted.
+        board_mut(&mut repository.inner.write(), &id).unwrap().nodes[0]
+            .images
+            .clear();
+        let preview = repository.unused_images(&[]).unwrap();
+        assert_eq!(preview.bytes, 2);
+        board_mut(&mut repository.inner.write(), &id).unwrap().nodes[0]
+            .attachments
+            .push(format!("/images/{id}/{restored}"));
+        fs::write(images.join(changed), [1, 2]).unwrap();
+        assert!(repository.stage_unused_images(&preview).unwrap().is_none());
     }
 
     #[test]

@@ -14,8 +14,8 @@ anyhow = "1"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
-gpui = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "a96bbc821e83e0973613a0fbb228759cbb513063", package = "gpui" }
-gpui_platform = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "a96bbc821e83e0973613a0fbb228759cbb513063", package = "gpui_platform", features = ["font-kit"] }
+gpui = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "8da4a8baf303f4402a65920bdb99e90986461f9b", package = "gpui" }
+gpui_platform = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "8da4a8baf303f4402a65920bdb99e90986461f9b", package = "gpui_platform", features = ["font-kit"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
 libc = "0.2"
 lz4_flex = "0.14.0"
@@ -23,6 +23,8 @@ parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2"
+tempfile = "3"
+trash = "5.4"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -34,7 +36,7 @@ foreign-types = "0.5"
 # GPUI's Linux windowing backends are opt-in. Without them gpui_linux silently
 # falls back to a headless platform: the app runs but never opens a window.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-gpui_platform = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "a96bbc821e83e0973613a0fbb228759cbb513063", package = "gpui_platform", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "8da4a8baf303f4402a65920bdb99e90986461f9b", package = "gpui_platform", features = ["font-kit", "wayland", "x11"] }
 
 # Builds the file:// URL GPUI's desktop opener takes on Linux and the BSDs.
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
@@ -52,8 +54,7 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "a96bbc821e83e0973613a0fbb228759cbb513063", features = ["test-support"] }
-tempfile = "3"
+gpui = { git = "https://github.com/Bisquit-Host/gpui-bisquit", rev = "8da4a8baf303f4402a65920bdb99e90986461f9b", features = ["test-support"] }
 
 [profile.release]
 lto = "thin"

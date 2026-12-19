@@ -17,8 +17,7 @@ use super::icons::Icon;
 use super::keymap::{FitCanvas, ResetZoom, ZoomIn, ZoomOut, platform_shortcut};
 use super::theme;
 use super::tooltip::{tip, tip_with_shortcut};
-use crate::layout::CARD_WIDTH;
-use crate::layout::Position;
+use crate::layout::{CARD_WIDTH, Position, compute_positions};
 use crate::model::{BoardNode, NodeStatus};
 use crate::storage::now_ms;
 use gpui::{
@@ -26,6 +25,8 @@ use gpui::{
     MouseUpEvent, PinchEvent, Pixels, Point, Role, ScrollEvent, SharedString, Window, canvas, div,
     fill, point, prelude::*, px, size,
 };
+use image::Pixel;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,13 +74,112 @@ pub(in crate::ui) struct CameraGlide {
     started: Instant,
 }
 
+/// Board order is also paint order. Keep the geometry packed so panning and
+/// hit testing skip off-screen cards without chasing IDs or loading prompts.
+#[derive(Default)]
+pub(super) struct CanvasScene {
+    pub(super) by_id: HashMap<String, usize>,
+    pub(super) image_count: usize,
+    cards: Vec<Option<CardBounds>>,
+    edges: Vec<(usize, usize, bool)>,
+}
+
 #[derive(Clone, Copy)]
-struct MinimapNodeRect {
-    x: f32,
-    y: f32,
-    width: f32,
+struct CardBounds {
+    position: Position,
     height: f32,
     status: NodeStatus,
+}
+
+type DraggedCard = Option<(usize, Position)>;
+
+impl CanvasScene {
+    pub(super) fn new(nodes: &[BoardNode], cards: &[Arc<CanvasNode>]) -> Self {
+        let by_id: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.id.clone(), i))
+            .collect();
+        let positions = compute_positions(nodes, |i| cards[i].scene.height);
+        let cards = positions
+            .into_iter()
+            .zip(cards)
+            .map(|(position, card)| {
+                Some(CardBounds {
+                    position: position?,
+                    height: card.scene.height,
+                    status: card.node.status,
+                })
+            })
+            .collect();
+        let mut edges = Vec::new();
+        let mut image_count = 0;
+        for (child, node) in nodes.iter().enumerate() {
+            image_count += node.images.len();
+            let parent = node.parent_id.iter().map(|id| (id, false));
+            let merged = node.merged_from.iter().map(|id| (id, true));
+            for (id, merged) in parent.chain(merged) {
+                if let Some(&parent) = by_id.get(id) {
+                    edges.push((parent, child, merged));
+                }
+            }
+        }
+        Self {
+            by_id,
+            image_count,
+            cards,
+            edges,
+        }
+    }
+
+    pub(super) fn occupied(&self) -> impl Iterator<Item = (Position, f32)> + '_ {
+        self.cards
+            .iter()
+            .flatten()
+            .map(|card| (card.position, card.height))
+    }
+
+    fn card(&self, index: usize, drag: DraggedCard) -> Option<(Position, f32)> {
+        let card = self.cards[index]?;
+        let position = match drag {
+            Some((dragged, current)) if dragged == index => current,
+            _ => card.position,
+        };
+        Some((position, card.height))
+    }
+
+    fn bounds(&self, drag: DraggedCard) -> Option<(f32, f32, f32, f32)> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for i in 0..self.cards.len() {
+            let Some((position, height)) = self.card(i, drag) else {
+                continue;
+            };
+            min_x = min_x.min(position.x);
+            min_y = min_y.min(position.y);
+            max_x = max_x.max(position.x + CARD_WIDTH);
+            max_y = max_y.max(position.y + height);
+        }
+        (min_x.is_finite() && min_y.is_finite()).then_some((min_x, min_y, max_x, max_y))
+    }
+
+    fn connectors(&self, drag: DraggedCard) -> impl Iterator<Item = CanvasConnector> {
+        self.edges
+            .iter()
+            .filter_map(move |&(parent, child, merged)| {
+                let (from, height) = self.card(parent, drag)?;
+                let (to, _) = self.card(child, drag)?;
+                Some(CanvasConnector {
+                    from_x: from.x + CARD_WIDTH / 2.,
+                    from_y: from.y + height,
+                    to_x: to.x + CARD_WIDTH / 2.,
+                    to_y: to.y,
+                    merged,
+                })
+            })
+    }
 }
 
 pub(super) struct MinimapScene {
@@ -88,7 +188,73 @@ pub(super) struct MinimapScene {
     scale: f32,
     offset_x: f32,
     offset_y: f32,
-    node_rects: Arc<Vec<MinimapNodeRect>>,
+    markers: Option<(f32, Arc<gpui::RenderImage>)>,
+}
+
+impl MinimapScene {
+    pub(super) fn new(scene: &CanvasScene) -> Option<Self> {
+        const PADDING: f32 = 6.;
+        if scene.cards.len() < 2 {
+            return None;
+        }
+        let (min_x, min_y, max_x, max_y) = scene.bounds(None)?;
+        let world_width = (max_x - min_x).max(1.);
+        let world_height = (max_y - min_y).max(1.);
+        let scale = ((MINIMAP_WIDTH - PADDING * 2.) / world_width)
+            .min((MINIMAP_HEIGHT - PADDING * 2.) / world_height);
+        Some(Self {
+            min_x,
+            min_y,
+            scale,
+            offset_x: (MINIMAP_WIDTH - world_width * scale) / 2.,
+            offset_y: (MINIMAP_HEIGHT - world_height * scale) / 2.,
+            markers: None,
+        })
+    }
+
+    /// The markers change only with the board or the display scale. Paint the
+    /// moving viewport separately so camera motion costs one image and one quad.
+    fn markers(&mut self, scene: &CanvasScene, density: f32) -> Arc<gpui::RenderImage> {
+        if let Some((scale, image)) = &self.markers
+            && *scale == density
+        {
+            return image.clone();
+        }
+        let px = |value: f32| (value * density).round() as u32;
+        let mut pixels = image::RgbaImage::new(px(MINIMAP_WIDTH), px(MINIMAP_HEIGHT));
+        for &CardBounds {
+            position,
+            height,
+            status,
+        } in scene.cards.iter().flatten()
+        {
+            let x = self.offset_x + (position.x - self.min_x) * self.scale;
+            let y = self.offset_y + (position.y - self.min_y) * self.scale;
+            let right = px(x + (CARD_WIDTH * self.scale).max(2.)).min(pixels.width());
+            let bottom = px(y + (height * self.scale).max(2.)).min(pixels.height());
+            let color = match status {
+                NodeStatus::Running => theme::ACCENT,
+                NodeStatus::Error => theme::DANGER,
+                _ => theme::DIM,
+            };
+            // GPUI takes straight-alpha BGRA. Blend overlapping markers in board order.
+            let [b, g, r, _] = color.to_le_bytes();
+            let marker = image::Rgba([b, g, r, (0.78_f32 * 255.).round() as u8]);
+            for row in px(y)..bottom {
+                for col in px(x)..right {
+                    let pixel = pixels.get_pixel_mut(col, row);
+                    if pixel[3] == 0 {
+                        *pixel = marker;
+                    } else {
+                        pixel.blend(&marker);
+                    }
+                }
+            }
+        }
+        let image = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        self.markers = Some((density, image.clone()));
+        image
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -226,6 +392,7 @@ pub(super) enum DragState {
         id: String,
         start: Point<Pixels>,
         origin: Position,
+        current: Option<Position>,
     },
     NodeClick {
         target: CanvasClickTarget,
@@ -238,108 +405,28 @@ fn pointer_moved(start: Point<Pixels>, position: Point<Pixels>) -> bool {
 }
 
 impl AppView {
-    /// Rebuilds board-space paint data when layout changes. Camera movement
-    /// only transforms and culls this geometry during rendering.
-    pub(super) fn refresh_canvas_scene(&mut self) {
-        const PADDING: f32 = 6.;
-
-        self.canvas_connectors = Arc::new(self.build_canvas_connectors());
-        let Some(board) = self.board.as_ref().filter(|board| board.nodes.len() >= 2) else {
-            self.minimap_scene = None;
-            return;
+    fn dragged_card(&self) -> DraggedCard {
+        let DragState::Node {
+            id,
+            current: Some(position),
+            ..
+        } = self.drag.as_ref()?
+        else {
+            return None;
         };
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for node in &board.nodes {
-            let Some(position) = self.layout.get(&node.id) else {
-                continue;
-            };
-            min_x = min_x.min(position.x);
-            min_y = min_y.min(position.y);
-            max_x = max_x.max(position.x + CARD_WIDTH);
-            max_y = max_y.max(position.y + self.card_height(node));
-        }
-        if !min_x.is_finite() || !min_y.is_finite() {
-            self.minimap_scene = None;
-            return;
-        }
-        let world_width = (max_x - min_x).max(1.);
-        let world_height = (max_y - min_y).max(1.);
-        let scale = ((MINIMAP_WIDTH - PADDING * 2.) / world_width)
-            .min((MINIMAP_HEIGHT - PADDING * 2.) / world_height);
-        let offset_x = PADDING + (MINIMAP_WIDTH - PADDING * 2. - world_width * scale) / 2.;
-        let offset_y = PADDING + (MINIMAP_HEIGHT - PADDING * 2. - world_height * scale) / 2.;
-        let node_rects = board
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                let position = self.layout.get(&node.id)?;
-                Some(MinimapNodeRect {
-                    x: offset_x + (position.x - min_x) * scale,
-                    y: offset_y + (position.y - min_y) * scale,
-                    width: (CARD_WIDTH * scale).max(2.),
-                    height: (self.card_height(node) * scale).max(2.),
-                    status: node.status,
-                })
-            })
-            .collect();
-        self.minimap_scene = Some(MinimapScene {
-            min_x,
-            min_y,
-            scale,
-            offset_x,
-            offset_y,
-            node_rects: Arc::new(node_rects),
-        });
+        Some((*self.canvas_scene.by_id.get(id)?, *position))
     }
 
-    fn build_canvas_connectors(&self) -> Vec<CanvasConnector> {
-        self.board
-            .iter()
-            .flat_map(|board| &board.nodes)
-            .flat_map(|node| {
-                let parent = node.parent_id.iter().map(|parent| (parent, false));
-                let merged = node.merged_from.iter().map(|parent| (parent, true));
-                parent
-                    .chain(merged)
-                    .filter_map(|(parent, merged)| self.connector(parent, &node.id, merged))
-            })
-            .collect()
-    }
-
-    fn connector(&self, parent: &str, child: &str, merged: bool) -> Option<CanvasConnector> {
-        let parent_position = self.current_position(parent)?;
-        let node_position = self.current_position(child)?;
-        let parent_height = self.heights.get(parent).copied()?;
-        Some(CanvasConnector {
-            from_x: parent_position.x + CARD_WIDTH / 2.,
-            from_y: parent_position.y + parent_height,
-            to_x: node_position.x + CARD_WIDTH / 2.,
-            to_y: node_position.y,
-            merged,
-        })
+    pub(super) fn current_position(&self, id: &str) -> Option<Position> {
+        let index = *self.canvas_scene.by_id.get(id)?;
+        Some(self.canvas_scene.card(index, self.dragged_card())?.0)
     }
 
     fn fit_canvas(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(board) = &self.board else { return };
-        if board.nodes.is_empty() {
+        let Some((min_x, min_y, max_x, max_y)) = self.canvas_scene.bounds(self.dragged_card())
+        else {
             return;
-        }
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for node in &board.nodes {
-            let Some(position) = self.current_position(&node.id) else {
-                continue;
-            };
-            min_x = min_x.min(position.x);
-            min_y = min_y.min(position.y);
-            max_x = max_x.max(position.x + CARD_WIDTH);
-            max_y = max_y.max(position.y + self.card_height(node));
-        }
+        };
         // Fit into what the header and composer leave uncovered.
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width) - 100.;
@@ -534,21 +621,19 @@ impl AppView {
     pub(super) fn render_canvas(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.advance_camera_glide(window, cx);
         let viewport = window.viewport_size();
-        let minimap = self.render_minimap(viewport, cx);
+        let minimap = self.render_minimap(window, cx);
         let zoom_controls = self.render_zoom_controls(cx);
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
-        let board = self.board.as_ref();
         let now = now_ms();
-
-        let visible_nodes = board
-            .into_iter()
-            .flat_map(|board| board.nodes.iter().enumerate())
-            .filter_map(|(node_index, node)| {
-                let position = self.current_position(&node.id)?;
+        let drag = self.dragged_card();
+        let scene = self.canvas_scene.clone();
+        let visible_nodes = (0..scene.cards.len())
+            .filter_map(|node_index| {
+                let (position, height) = scene.card(node_index, drag)?;
                 let screen_x = self.camera_x + position.x * self.zoom;
                 let screen_y = self.camera_y + position.y * self.zoom;
-                let height = self.card_height(node) * self.zoom;
+                let height = height * self.zoom;
                 rect_is_visible(
                     screen_x,
                     screen_y,
@@ -558,14 +643,17 @@ impl AppView {
                     viewport_height,
                     VIEWPORT_CULL_MARGIN,
                 )
-                .then(|| CanvasNodeFrame {
-                    node_index,
-                    screen_x,
-                    screen_y,
-                    height,
-                    targeted: self.targets.iter().any(|target| target.node_id == node.id),
-                    status_line: (node.status == NodeStatus::Running)
-                        .then(|| self.running_status_line(node, now)),
+                .then(|| {
+                    let node = &self.canvas_nodes[node_index].node;
+                    CanvasNodeFrame {
+                        node_index,
+                        screen_x,
+                        screen_y,
+                        height,
+                        targeted: self.targets.iter().any(|target| target.node_id == node.id),
+                        status_line: (node.status == NodeStatus::Running)
+                            .then(|| self.running_status_line(node, now)),
+                    }
                 })
             })
             .collect::<Vec<_>>();
@@ -595,11 +683,6 @@ impl AppView {
         if exiting_toolbar.is_none() {
             self.toolbar_exit = None;
         }
-        let canvas_connectors = if self.transient_positions.is_empty() {
-            Arc::clone(&self.canvas_connectors)
-        } else {
-            Arc::new(self.build_canvas_connectors())
-        };
         let canvas_nodes = self.canvas_nodes.clone();
         let image_cache = self.image_cache.clone();
         let sprite_cache = self.sprite_cache.clone();
@@ -612,7 +695,7 @@ impl AppView {
             move |bounds, _, window, cx| {
                 paint_dot_grid(bounds, camera_x, camera_y, zoom, window);
                 paint_connectors(
-                    &canvas_connectors,
+                    scene.connectors(drag),
                     camera_x,
                     camera_y,
                     zoom,
@@ -880,18 +963,15 @@ impl AppView {
             })
     }
 
-    fn render_minimap(
-        &self,
-        viewport: gpui::Size<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let scene = self.minimap_scene.as_ref()?;
+    fn render_minimap(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let viewport = window.viewport_size();
+        let scene = self.minimap_scene.as_mut()?;
         let min_x = scene.min_x;
         let min_y = scene.min_y;
         let scale = scene.scale;
         let offset_x = scene.offset_x;
         let offset_y = scene.offset_y;
-        let node_rects = Arc::clone(&scene.node_rects);
+        let markers = scene.markers(&self.canvas_scene, window.scale_factor());
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
         let visible_world_x = -self.camera_x / self.zoom;
@@ -905,20 +985,9 @@ impl AppView {
         let map = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                for rect in node_rects.iter() {
-                    let color = match rect.status {
-                        NodeStatus::Running => theme::accent(),
-                        NodeStatus::Error => theme::danger(),
-                        _ => theme::dim(),
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(bounds.left() + px(rect.x), bounds.top() + px(rect.y)),
-                            size(px(rect.width), px(rect.height)),
-                        ),
-                        color.opacity(0.78),
-                    ));
-                }
+                let image_bounds =
+                    Bounds::new(bounds.origin, size(px(MINIMAP_WIDTH), px(MINIMAP_HEIGHT)));
+                let _ = window.paint_image(bounds, image_bounds, px(0.).into(), markers, 0, false);
                 window.paint_quad(fill(
                     Bounds::new(
                         point(
@@ -981,27 +1050,26 @@ impl AppView {
     fn canvas_node_at(&self, position: Point<Pixels>) -> Option<(usize, Position)> {
         let x = f32::from(position.x);
         let y = f32::from(position.y);
-        self.canvas_nodes
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, canvas_node)| {
-                let world_position = self.current_position(&canvas_node.node.id)?;
-                let screen_x = self.camera_x + world_position.x * self.zoom;
-                let screen_y = self.camera_y + world_position.y * self.zoom;
-                let width = CARD_WIDTH * self.zoom;
-                let height = self.card_height(&canvas_node.node) * self.zoom;
-                // The toolbar scales with the card, so its strip matches the
-                // card's width on whichever side of the card it is drawn.
-                let toolbar_height = NODE_TOOLBAR_HEIGHT * self.zoom;
-                let (top, bottom) = if self.node_toolbar_is_below(screen_y) {
-                    (screen_y, screen_y + height + toolbar_height)
-                } else {
-                    (screen_y - toolbar_height, screen_y + height)
-                };
-                (x >= screen_x && x <= screen_x + width && y >= top && y <= bottom)
-                    .then_some((index, world_position))
-            })
+        let drag = self.dragged_card();
+        (0..self.canvas_scene.cards.len()).rev().find_map(|index| {
+            let (world_position, height) = self.canvas_scene.card(index, drag)?;
+            let screen_x = self.camera_x + world_position.x * self.zoom;
+            let width = CARD_WIDTH * self.zoom;
+            if x < screen_x || x > screen_x + width {
+                return None;
+            }
+            let screen_y = self.camera_y + world_position.y * self.zoom;
+            let height = height * self.zoom;
+            // The toolbar scales with the card, so its strip matches the
+            // card's width on whichever side of the card it is drawn.
+            let toolbar_height = NODE_TOOLBAR_HEIGHT * self.zoom;
+            let (top, bottom) = if self.node_toolbar_is_below(screen_y) {
+                (screen_y, screen_y + height + toolbar_height)
+            } else {
+                (screen_y - toolbar_height, screen_y + height)
+            };
+            (y >= top && y <= bottom).then_some((index, world_position))
+        })
     }
 
     fn canvas_click_target(
@@ -1156,6 +1224,7 @@ impl AppView {
                     id: canvas_node.node.id.clone(),
                     start: event.position,
                     origin,
+                    current: None,
                 }),
             };
         } else {
@@ -1198,7 +1267,7 @@ impl AppView {
         if !matches!(self.overlay, Overlay::None) {
             return;
         }
-        match &self.drag {
+        match &mut self.drag {
             Some(DragState::NodeClick { start, .. })
                 if event.dragging() && pointer_moved(*start, event.position) =>
             {
@@ -1211,15 +1280,15 @@ impl AppView {
                 cx.notify();
             }
             Some(DragState::Node {
-                id, start, origin, ..
+                current,
+                start,
+                origin,
+                ..
             }) if event.dragging() && pointer_moved(*start, event.position) => {
-                self.transient_positions.insert(
-                    id.clone(),
-                    Position {
-                        x: origin.x + f32::from(event.position.x - start.x) / self.zoom,
-                        y: origin.y + f32::from(event.position.y - start.y) / self.zoom,
-                    },
-                );
+                *current = Some(Position {
+                    x: origin.x + f32::from(event.position.x - start.x) / self.zoom,
+                    y: origin.y + f32::from(event.position.y - start.y) / self.zoom,
+                });
                 cx.notify();
             }
             _ if !event.dragging() => {
@@ -1264,33 +1333,36 @@ impl AppView {
             return;
         }
         let drag = self.drag.take();
-        if let Some(DragState::Node { id, .. }) = drag {
-            if let Some(position) = self.transient_positions.remove(&id) {
-                self.on_board(cx, |this, board_id, cx| {
-                    // Pin every still-automatic card where it stands, not just
-                    // the dragged one. Otherwise the tree layout re-centres the
-                    // remaining cards and they flow into the space the user
-                    // just cleared.
-                    let mut positions: Vec<(String, f32, f32)> = this
-                        .board
-                        .iter()
-                        .flat_map(|board| &board.nodes)
-                        .filter(|node| node.id != id && (node.x.is_none() || node.y.is_none()))
-                        .filter_map(|node| {
-                            let current = this.layout.get(&node.id)?;
-                            Some((node.id.clone(), current.x, current.y))
-                        })
-                        .collect();
-                    positions.push((id.clone(), position.x, position.y));
-                    this.engine.repository().move_nodes(board_id, &positions)?;
-                    // Refresh the cheap immutable snapshot immediately so no
-                    // card falls back to its pre-drag slot while the async
-                    // repository event is still queued.
-                    this.board = this.engine.repository().board_snapshot(board_id);
-                    this.refresh_layout(cx);
-                    Ok(())
-                });
-            }
+        if let Some(DragState::Node {
+            id,
+            current: Some(position),
+            ..
+        }) = drag
+        {
+            self.on_board(cx, |this, board_id, cx| {
+                // Pin every still-automatic card where it stands, not just
+                // the dragged one. Otherwise the tree layout re-centres the
+                // remaining cards and they flow into the space the user
+                // just cleared.
+                let mut positions: Vec<(String, f32, f32)> = this
+                    .board
+                    .iter()
+                    .flat_map(|board| &board.nodes)
+                    .filter(|node| node.id != id && (node.x.is_none() || node.y.is_none()))
+                    .filter_map(|node| {
+                        let current = this.current_position(&node.id)?;
+                        Some((node.id.clone(), current.x, current.y))
+                    })
+                    .collect();
+                positions.push((id.clone(), position.x, position.y));
+                this.engine.repository().move_nodes(board_id, &positions)?;
+                // Refresh the cheap immutable snapshot immediately so no
+                // card falls back to its pre-drag slot while the async
+                // repository event is still queued.
+                this.board = this.engine.repository().board_snapshot(board_id);
+                this.refresh_layout(cx);
+                Ok(())
+            });
         } else if let Some(DragState::NodeClick { target, start }) = drag {
             // A click commits only on the original target. Dragging away must
             // not open an image, retry a generation, or delete a node.
@@ -1396,6 +1468,9 @@ fn friendly_activity(activity: &str) -> String {
 }
 
 #[cfg(test)]
+mod bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -1424,7 +1499,7 @@ mod tests {
     }
     use gpui::TestAppContext;
 
-    fn test_engine() -> (
+    pub(super) fn test_engine() -> (
         tempfile::TempDir,
         GenerationEngine,
         async_channel::Receiver<crate::storage::RepositoryEvent>,
@@ -1444,6 +1519,83 @@ mod tests {
         // from waking GPUI's deterministic foreground executor.
         let (_sender, receiver) = async_channel::unbounded();
         (directory, engine, receiver)
+    }
+
+    #[gpui::test]
+    fn a_drag_follows_the_card_across_a_board_reorder(cx: &mut TestAppContext) {
+        let (_directory, engine, receiver) = test_engine();
+        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
+        handle
+            .update(cx, |view, window, cx| {
+                let start = point(px(view.camera_x + 20.), px(view.camera_y + 20.));
+                view.canvas_mouse_down(
+                    &MouseDownEvent {
+                        position: start,
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                let pointer = start + point(px(450.), px(50.));
+                view.mouse_move(
+                    &MouseMoveEvent {
+                        position: pointer,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+
+                let board = Arc::make_mut(view.board.as_mut().unwrap());
+                let mut child = board.nodes[0].clone();
+                child.id = "child".into();
+                child.parent_id = Some("node".into());
+                board.nodes.insert(0, child);
+                view.refresh_layout(cx);
+
+                let moved = Position { x: 450., y: 50. };
+                assert_eq!(view.canvas_node_at(pointer), Some((1, moved)));
+                assert_eq!(view.canvas_node_at(start), None);
+                let edge = view
+                    .canvas_scene
+                    .connectors(view.dragged_card())
+                    .next()
+                    .unwrap();
+                assert_eq!(edge.from_x, moved.x + CARD_WIDTH / 2.);
+                assert_eq!(edge.from_y, moved.y + view.canvas_nodes[1].scene.height);
+                assert_eq!(edge.to_x, CARD_WIDTH / 2.);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn minimap_reuses_markers_at_the_same_scale_and_preserves_status_colors() {
+        let marker = |x, status| {
+            Some(CardBounds {
+                position: Position { x, y: 0. },
+                height: 300.,
+                status,
+            })
+        };
+        let scene = CanvasScene {
+            cards: vec![
+                marker(0., NodeStatus::Running),
+                marker(500., NodeStatus::Error),
+            ],
+            ..Default::default()
+        };
+        let mut map = MinimapScene::new(&scene).unwrap();
+        let image = map.markers(&scene, 1.);
+        assert!(Arc::ptr_eq(&image, &map.markers(&scene, 1.)));
+        let retina = map.markers(&scene, 2.);
+        assert_eq!(retina.size(0).width.0, 2 * image.size(0).width.0);
+        for color in [theme::ACCENT, theme::DANGER] {
+            let [b, g, r, _] = color.to_le_bytes();
+            let (pixels, _) = retina.as_bytes(0).unwrap().as_chunks::<4>();
+            assert!(pixels.contains(&[b, g, r, 199]));
+        }
     }
 
     #[gpui::test]

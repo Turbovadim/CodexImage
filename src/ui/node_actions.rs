@@ -276,18 +276,7 @@ impl AppView {
     /// `anchor`. New cards are always pinned; left to the tree layout they land
     /// at the far end of a row and move whenever the tree reflows.
     pub(super) fn free_position(&self, anchor: Position, count: usize, height: f32) -> (f32, f32) {
-        let occupied: Vec<_> = self
-            .layout
-            .iter()
-            .map(|(id, position)| {
-                let height = self
-                    .heights
-                    .get(id)
-                    .copied()
-                    .unwrap_or(ESTIMATED_CARD_HEIGHT);
-                (*position, height)
-            })
-            .collect();
+        let occupied: Vec<_> = self.canvas_scene.occupied().collect();
         let spot = free_spot_near(anchor, row_width(count), height, &occupied);
         (spot.x, spot.y)
     }

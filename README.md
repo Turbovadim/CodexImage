@@ -144,6 +144,18 @@ Codex keeps raw files in its generated-images directory.
 Set `CODEXIMAGE_REINGEST_CONDITIONING=0` to turn conditioning off. Use a value
 between `0` and `1` to reduce its strength.
 
+### Reclaim disk space
+
+Open Settings with `⌘,` or `Ctrl+,` to see how much space unused images take
+across all boards. Once generations and chats finish, choose **Move to Trash**
+to review the estimate and confirm. CodexImage groups discarded outputs,
+attachments and thumbnails in one dated folder. Delete that folder from Trash
+after review to reclaim the space.
+
+Cleanup skips images still used by a card or draft, earlier takes, recent
+imports and cards you can still undo. It leaves Codex's raw files alone.
+Temporary copies prepared for a generation are removed when that run ends.
+
 ## Keyboard shortcuts
 
 | Key | Action |

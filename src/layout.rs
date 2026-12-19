@@ -1,5 +1,5 @@
 use crate::model::BoardNode;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const CARD_WIDTH: f32 = 340.0;
 const H_GAP: f32 = 64.0;
@@ -41,7 +41,38 @@ pub fn compute_layout(
     nodes: &[BoardNode],
     heights: &HashMap<String, f32>,
 ) -> HashMap<String, Position> {
-    let mut tree = Tree::new(nodes, heights);
+    let positions = compute_positions(nodes, |i| {
+        heights
+            .get(&nodes[i].id)
+            .copied()
+            .unwrap_or(ESTIMATED_CARD_HEIGHT)
+    });
+    nodes
+        .iter()
+        .zip(positions)
+        .filter_map(|(node, position)| Some((node.id.clone(), position?)))
+        .collect()
+}
+
+/// Keep positions in board order so the canvas can index them directly.
+pub(crate) fn compute_positions(
+    nodes: &[BoardNode],
+    height: impl Fn(usize) -> f32,
+) -> Vec<Option<Position>> {
+    let manual: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            Some(Position {
+                x: node.x?,
+                y: node.y?,
+            })
+        })
+        .collect();
+    // The composer pins new cards. Only older or mixed boards need the tree.
+    if manual.iter().all(Option::is_some) {
+        return manual;
+    }
+    let mut tree = Tree::new(nodes, manual, height);
 
     let mut root_x = 0.0;
     for root_index in 0..tree.roots.len() {
@@ -60,11 +91,16 @@ pub fn compute_layout(
         .filter(|&node| tree.manual[node].is_some() && tree.positions[node].is_some())
         .map(|node| tree.rect(node))
         .collect();
+    // Automatic subtrees already have disjoint horizontal bands and children
+    // start a full gap below their parent. Only pins can break that spacing.
+    if occupied.is_empty() {
+        return tree.positions;
+    }
     for root_index in 0..tree.roots.len() {
         let root = tree.roots[root_index];
         tree.separate(root, &mut occupied);
     }
-    tree.into_positions()
+    tree.positions
 }
 
 /// Width of a row of `count` cards laid out one `COLUMN_STEP` apart.
@@ -102,30 +138,51 @@ pub fn free_spot_near(
         bottom: y + height,
     };
 
-    let mut rows = vec![anchor.y];
-    for card in &cards {
-        rows.extend([card.bottom + V_GAP, card.y - V_GAP - height]);
+    if !cards
+        .iter()
+        .any(|card| block(anchor.x, anchor.y).overlaps(*card))
+    {
+        return anchor;
     }
+    // Pinned rows often repeat the same two candidates hundreds of times.
+    // Keep the original iteration order for ties.
+    let rows = std::iter::once(anchor.y).chain(
+        cards
+            .iter()
+            .flat_map(|card| [card.bottom + V_GAP, card.y - V_GAP - height]),
+    );
+    let mut seen = HashSet::new();
+    let mut in_row = Vec::new();
+    let mut columns = Vec::new();
     let mut best = anchor;
     let mut best_cost = f32::INFINITY;
     for y in rows {
         let row_cost = (y - anchor.y).abs() * ROW_BIAS;
-        if row_cost >= best_cost {
+        if row_cost >= best_cost || !seen.insert(y.to_bits()) {
             continue;
         }
-        let in_row: Vec<Rect> = cards
-            .iter()
-            .copied()
-            .filter(|card| card.y < y + height + OVERLAP_MARGIN && card.bottom > y - OVERLAP_MARGIN)
-            .collect();
-        let columns = std::iter::once(anchor.x).chain(
+        in_row.clear();
+        in_row.extend(cards.iter().copied().filter(|card| {
+            y < card.bottom + OVERLAP_MARGIN && y + height > card.y - OVERLAP_MARGIN
+        }));
+        columns.clear();
+        columns.push(anchor.x);
+        columns.extend(
             in_row
                 .iter()
                 .flat_map(|card| [card.right + H_GAP, card.x - H_GAP - width]),
         );
-        for x in columns {
+        // All cards have the same width. Of those starting before the block
+        // ends, the last also reaches furthest right.
+        in_row.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        for &x in &columns {
             let cost = (x - anchor.x).hypot(row_cost);
-            if cost < best_cost && !in_row.iter().any(|card| block(x, y).overlaps(*card)) {
+            if cost >= best_cost {
+                continue;
+            }
+            let candidate = block(x, y);
+            let end = in_row.partition_point(|card| candidate.right > card.x - OVERLAP_MARGIN);
+            if end == 0 || !candidate.overlaps(in_row[end - 1]) {
                 best = Position { x, y };
                 best_cost = cost;
             }
@@ -134,8 +191,7 @@ pub fn free_spot_near(
     best
 }
 
-struct Tree<'nodes> {
-    nodes: &'nodes [BoardNode],
+struct Tree {
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
     manual: Vec<Option<Position>>,
@@ -147,8 +203,12 @@ struct Tree<'nodes> {
     shift_generation: u32,
 }
 
-impl<'nodes> Tree<'nodes> {
-    fn new(nodes: &'nodes [BoardNode], heights: &'nodes HashMap<String, f32>) -> Self {
+impl Tree {
+    fn new(
+        nodes: &[BoardNode],
+        manual: Vec<Option<Position>>,
+        height: impl Fn(usize) -> f32,
+    ) -> Self {
         let node_count = nodes.len();
         let ids: HashMap<&str, usize> = nodes
             .iter()
@@ -174,27 +234,10 @@ impl<'nodes> Tree<'nodes> {
         }
 
         Self {
-            nodes,
             children,
             roots,
-            manual: nodes
-                .iter()
-                .map(|node| {
-                    Some(Position {
-                        x: node.x?,
-                        y: node.y?,
-                    })
-                })
-                .collect(),
-            heights: nodes
-                .iter()
-                .map(|node| {
-                    heights
-                        .get(node.id.as_str())
-                        .copied()
-                        .unwrap_or(ESTIMATED_CARD_HEIGHT)
-                })
-                .collect(),
+            manual,
+            heights: (0..node_count).map(height).collect(),
             widths: vec![CARD_WIDTH; node_count],
             positions: vec![None; node_count],
             visiting: vec![false; node_count],
@@ -219,16 +262,6 @@ impl<'nodes> Tree<'nodes> {
             right: position.x + CARD_WIDTH,
             bottom: position.y + self.height(node),
         }
-    }
-
-    fn into_positions(self) -> HashMap<String, Position> {
-        let mut result = HashMap::with_capacity(self.positions.len());
-        for (index, position) in self.positions.into_iter().enumerate() {
-            if let Some(position) = position {
-                result.insert(self.nodes[index].id.clone(), position);
-            }
-        }
-        result
     }
 
     /// Records how wide each subtree is, ignoring manually placed children

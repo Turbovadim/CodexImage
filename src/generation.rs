@@ -538,14 +538,19 @@ impl GenerationEngine {
             .filter_map(|url| self.inner.repository.image_path(&board.id, url))
             .filter(|path| path.exists())
             .collect();
-        let reingest_directory = workspace
-            .join("reingest")
-            .join(&node.id)
-            .join(node.run_started_at.unwrap_or(node.created_at).to_string());
-        let source_paths = conditioner::prepare_source_images(&source_paths, &reingest_directory);
+        // Only this run reads the prepared inputs. Keep them through finalize
+        // and release them on every return, including cancellation and errors.
+        let scratch = tempfile::Builder::new()
+            .prefix("reingest-")
+            .tempdir_in(&workspace)
+            .ok();
+        let source_paths = match &scratch {
+            Some(dir) => conditioner::prepare_source_images(&source_paths, dir.path()),
+            None => source_paths,
+        };
         let same_run_conditioner = if conditioner::enabled() {
             same_run_conditioner_executable().and_then(|executable| {
-                let directory = reingest_directory.join("same-run");
+                let directory = scratch.as_ref()?.path().join("same-run");
                 fs::create_dir_all(&directory)
                     .ok()
                     .map(|()| (executable, directory))

@@ -17,6 +17,7 @@ use gpui::{
     MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Resource, Role, ScrollEvent, StyledImage,
     Window, div, img, prelude::*, px,
 };
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,9 @@ pub(super) struct Lightbox {
     pub(super) pan_y: f32,
     pub(super) pending: Option<LightboxLocation>,
     pub(super) memory: LightboxMemory,
+    /// Previous and next images for both prefetch and the navigation arrows.
+    /// These follow the displayed image, even while a new one is loading.
+    pub(super) neighbors: OnceCell<[Option<String>; 2]>,
     /// Where the before/after divider sits, as a fraction of the image width.
     /// `None` while not comparing.
     pub(super) compare: Option<f32>,
@@ -74,6 +78,15 @@ pub(super) struct LightboxLocation {
 }
 
 impl Lightbox {
+    fn neighbor_images(&self, board: Option<&Board>) -> &[Option<String>; 2] {
+        self.neighbors.get_or_init(|| {
+            let current = self.displayed_location();
+            [-1, 1].map(|step| {
+                lightbox_target(board?, &self.memory, &current, step, 0).map(|target| target.image)
+            })
+        })
+    }
+
     fn displayed_location(&self) -> LightboxLocation {
         LightboxLocation {
             node_id: self.node_id.clone(),
@@ -98,6 +111,7 @@ impl Lightbox {
         self.memory.remember(&target);
         self.node_id = target.node_id;
         self.image = target.image;
+        self.neighbors.take();
         self.reset_view();
         true
     }
@@ -250,9 +264,7 @@ pub(super) fn lightbox_target(
         // other. Multi-image cards stay self-contained so left/right never
         // leaves them, and they are never landed on from a sibling.
         // Siblings share a parent; top-level cards share having none.
-        // Horizontal navigation runs during both render and prefetch. Select
-        // the neighboring sort key in-place instead of allocating and sorting
-        // every sibling on each call.
+        // Select the neighboring sort key without sorting all siblings.
         if node.images.len() != 1 {
             return None;
         }
@@ -408,6 +420,7 @@ impl AppView {
             pan_y: 0.,
             pending: None,
             memory,
+            neighbors: OnceCell::new(),
             compare: None,
         });
         window.focus(&self.lightbox_focus, cx);
@@ -472,22 +485,16 @@ impl AppView {
             self.show_error(error, cx);
         }
 
-        let Some((board, lightbox)) = self.board.as_ref().and_then(|board| {
-            let Overlay::Lightbox(lightbox) = &self.overlay else {
-                return None;
-            };
-            Some((board, lightbox))
-        }) else {
+        let Overlay::Lightbox(lightbox) = &self.overlay else {
             return;
         };
-        let current = lightbox.displayed_location();
         let mut previous_path = None;
-        for horizontal in [-1, 1] {
-            let Some(target) = lightbox_target(board, &lightbox.memory, &current, horizontal, 0)
-            else {
-                continue;
-            };
-            let path = self.display_image_path(&target.image, true);
+        for image in lightbox
+            .neighbor_images(self.board.as_deref())
+            .iter()
+            .flatten()
+        {
+            let path = self.display_image_path(image, true);
             if previous_path.as_ref() == Some(&path) {
                 continue;
             }
@@ -533,11 +540,7 @@ impl AppView {
         let Overlay::Lightbox(lightbox) = &self.overlay else {
             return None;
         };
-        self.board
-            .as_ref()?
-            .nodes
-            .iter()
-            .find(|node| node.id == lightbox.node_id)?
+        self.node(&lightbox.node_id)?
             .compare_source(&lightbox.image)
     }
 
@@ -664,10 +667,7 @@ impl AppView {
                 _ => img(thumbnail_path),
             }
         };
-        let node = self
-            .board
-            .as_ref()
-            .and_then(|board| board.nodes.iter().find(|node| node.id == lightbox.node_id));
+        let node = self.node(&lightbox.node_id);
         let images = node.map(|node| node.image_set(&lightbox.image));
         let is_reference = node.is_some_and(|node| node.is_reference(&lightbox.image));
         let image_index = images
@@ -880,17 +880,12 @@ impl AppView {
                     }),
             )
             .child(toolbar);
-        let location = lightbox.displayed_location();
-        for (direction, id, glyph, hint) in [
-            (-1, "lightbox-previous", "‹", "Previous image"),
-            (1, "lightbox-next", "›", "Next image"),
+        let [previous, next] = lightbox.neighbor_images(self.board.as_deref());
+        for (target, direction, id, glyph, hint) in [
+            (previous, -1, "lightbox-previous", "‹", "Previous image"),
+            (next, 1, "lightbox-next", "›", "Next image"),
         ] {
-            if self
-                .board
-                .as_ref()
-                .and_then(|board| lightbox_target(board, &lightbox.memory, &location, direction, 0))
-                .is_none()
-            {
+            if target.is_none() {
                 continue;
             }
             let mut chevron = div()
@@ -1169,19 +1164,38 @@ mod tests {
             pan_y: -20.,
             pending: None,
             memory: LightboxMemory::default(),
+            neighbors: Default::default(),
             compare: None,
         };
         let destination = LightboxLocation {
             node_id: "node-b".into(),
             image: "b.png".into(),
         };
+        let board = Board {
+            id: "board".into(),
+            title: "Board".into(),
+            created_at: 0,
+            image_sizes: Default::default(),
+            nodes: vec![
+                tree_node("node-a", None, &["a.png"], 0),
+                tree_node("node-b", None, &["b.png"], 1),
+            ],
+        };
 
         lightbox.request(destination.clone());
+        assert_eq!(
+            lightbox.neighbor_images(Some(&board)),
+            &[None, Some("b.png".into())]
+        );
         assert_eq!(lightbox.displayed_location().image, "a.png");
         assert_eq!(lightbox.navigation_origin(), destination);
         assert_eq!(lightbox.zoom, 3.);
 
         assert!(lightbox.commit_pending(&destination));
+        assert_eq!(
+            lightbox.neighbor_images(Some(&board)),
+            &[Some("a.png".into()), None]
+        );
         assert_eq!(lightbox.displayed_location(), destination);
         assert_eq!(lightbox.zoom, 1.);
         assert_eq!((lightbox.pan_x, lightbox.pan_y), (0., 0.));
@@ -1198,6 +1212,7 @@ mod tests {
             pan_y: 0.,
             pending: None,
             memory: LightboxMemory::default(),
+            neighbors: Default::default(),
             compare: None,
         };
 
@@ -1221,6 +1236,7 @@ mod tests {
             pan_y: 0.,
             pending: None,
             memory: LightboxMemory::default(),
+            neighbors: Default::default(),
             compare: None,
         };
         let focal_x = 200.;
@@ -1244,6 +1260,7 @@ mod tests {
             pan_y: 0.,
             pending: None,
             memory: LightboxMemory::default(),
+            neighbors: Default::default(),
             compare: None,
         };
 

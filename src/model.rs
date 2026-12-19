@@ -89,6 +89,15 @@ fn default_aspect() -> String {
 }
 
 impl BoardNode {
+    /// All stored images the node needs, including previous takes and shared inputs.
+    pub fn image_urls(&self) -> impl Iterator<Item = &String> {
+        self.images
+            .iter()
+            .chain(&self.attempts)
+            .chain(&self.attachments)
+            .chain(&self.source_images)
+    }
+
     /// Text the agent attached that the card does not already show elsewhere:
     /// the done footer covers `Done`, and the error line covers a summary that
     /// was reused as the error message.
