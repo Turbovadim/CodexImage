@@ -1330,7 +1330,7 @@ mod bench;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::test_support::test_window;
+    use crate::ui::test_support::{test_engine, test_window};
     use gpui::TestAppContext;
 
     #[test]
@@ -1375,6 +1375,88 @@ mod tests {
                 ));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn card_chat_history_restores_the_selected_conversation(cx: &mut TestAppContext) {
+        use crate::model::ChatRole;
+
+        let (_directory, engine, receiver) = test_engine();
+        let repository = engine.repository();
+        repository
+            .append_chat("board", "node", ChatRole::User, "First question".into())
+            .unwrap();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppView::new(engine, receiver, window, cx));
+        view.update_in(cx, |view, window, cx| view.open_chat("node", window, cx));
+        for selector in ["new-chat", "chat-history", "chat-thread-1"] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            if selector == "new-chat" {
+                view.read_with(cx, |view, _| assert!(view.chat_rows.is_empty()));
+                repository
+                    .append_chat("board", "node", ChatRole::User, "Second question".into())
+                    .unwrap();
+                view.update_in(cx, |view, _, cx| {
+                    view.board = repository.board_snapshot("board");
+                    view.refresh_overlay_data(cx);
+                });
+            }
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.chat_rows.len(), 1);
+            assert_eq!(view.chat_rows[0].text, "First question");
+            assert_eq!(
+                view.node("node").unwrap().previous_chats[0][0].text,
+                "Second question"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn copying_a_backwards_chat_selection_preserves_message_order(cx: &mut TestAppContext) {
+        use crate::model::{ChatMessage, ChatRole};
+        use crate::ui::keymap;
+        use gpui::Modifiers;
+
+        cx.update(keymap::bind_keys);
+        let (_directory, engine, receiver) = test_engine();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppView::new(engine, receiver, window, cx));
+        view.update_in(cx, |view, window, cx| {
+            Arc::make_mut(view.board.as_mut().unwrap()).nodes[0].chat = vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "Why?".into(),
+                    at: 1,
+                },
+                ChatMessage {
+                    role: ChatRole::Agent,
+                    text: "Café\n☕".into(),
+                    at: 2,
+                },
+            ];
+            view.open_chat("node", window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (start, end) = view.read_with(cx, |view, _| {
+            let bounds = view.chat_list_state.viewport_bounds();
+            // The bottom-aligned list ends with a two-line reply below the question.
+            (
+                bounds.bottom_right() - point(px(2.), px(2.)),
+                bounds.bottom_left() + point(px(2.), px(-85.)),
+            )
+        });
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_keystrokes(keymap::platform_shortcut("cmd-c", "ctrl-c"));
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text()),
+            Some("Why?\n\nCafé\n☕".into())
+        );
     }
 
     #[gpui::test]

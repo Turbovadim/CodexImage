@@ -390,6 +390,17 @@ impl AppView {
                 this.change_settings(|settings| settings.lineage_refs = count, cx)
             }))
         }));
+        let conditioner =
+            segmented().children([(false, "Off"), (true, "On")].map(|(enabled, label)| {
+                segment(
+                    format!("conditioner-{label}"),
+                    label,
+                    settings.conditioner == enabled,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_settings(|settings| settings.conditioner = enabled, cx)
+                }))
+            }));
         let panel = panel("settings-panel", "Codex settings", 620.)
             .child(header(title("Codex settings"), None, cx))
             .child(
@@ -413,6 +424,11 @@ impl AppView {
                         "Chain references",
                         "Earlier images from a card's own chain, sent along as identity reference",
                         references,
+                    ))
+                    .child(row(
+                        "Image conditioner",
+                        "Correct repeating pixel patterns in generated images and edit inputs",
+                        conditioner,
                     ))
                     .child(row(
                         "Unused images",
@@ -459,7 +475,7 @@ impl AppView {
                 .into_any_element();
         }
         let max_height =
-            (f32::from(window.viewport_size().height) - 374.).max(4. * MODEL_ROW_HEIGHT);
+            (f32::from(window.viewport_size().height) - 418.).max(3. * MODEL_ROW_HEIGHT);
         let default_model = self
             .codex_models
             .iter()

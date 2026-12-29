@@ -51,7 +51,6 @@ pub struct GenerationEngine {
 
 struct EngineInner {
     repository: Repository,
-    settings: Settings,
     jobs: Mutex<HashMap<String, Arc<JobControl>>>,
     /// Chats have separate cancellation and do not count toward the generation limit.
     chats: Mutex<HashMap<String, Arc<JobControl>>>,
@@ -137,11 +136,9 @@ impl Runtime {
 
 impl GenerationEngine {
     pub fn new(repository: Repository) -> Self {
-        let settings = Settings::load(repository.paths().root.join("settings.json"));
         Self {
             inner: Arc::new(EngineInner {
                 repository,
-                settings,
                 jobs: Mutex::new(HashMap::new()),
                 chats: Mutex::new(HashMap::new()),
                 submission_lock: Mutex::new(()),
@@ -151,7 +148,7 @@ impl GenerationEngine {
     }
 
     pub fn settings(&self) -> Settings {
-        self.inner.settings.clone()
+        self.inner.repository.settings.clone()
     }
 
     /// Resolve Codex on a background thread at startup to avoid login shell delays.
@@ -529,24 +526,25 @@ impl GenerationEngine {
             .filter(|path| path.exists())
             .collect();
         // Keep prepared inputs alive through finalization, including early returns.
-        let scratch = tempfile::Builder::new()
-            .prefix("reingest-")
-            .tempdir_in(&workspace)
-            .ok();
+        let scratch = if self.settings().conditioner_enabled() {
+            tempfile::Builder::new()
+                .prefix("reingest-")
+                .tempdir_in(&workspace)
+                .ok()
+        } else {
+            None
+        };
         let source_paths = match &scratch {
             Some(dir) => conditioner::prepare_source_images(&source_paths, dir.path()),
             None => source_paths,
         };
-        let same_run_conditioner = if conditioner::enabled() {
-            same_run_conditioner_executable().and_then(|executable| {
-                let directory = scratch.as_ref()?.path().join("same-run");
-                fs::create_dir_all(&directory)
-                    .ok()
-                    .map(|()| (executable, directory))
-            })
-        } else {
-            None
-        };
+        let same_run_conditioner = scratch.as_ref().and_then(|dir| {
+            let executable = same_run_conditioner_executable()?;
+            let directory = dir.path().join("same-run");
+            fs::create_dir_all(&directory)
+                .ok()
+                .map(|()| (executable, directory))
+        });
         if control.termination.lock().is_some() {
             return self.finalize(board, node, control, &mut Runtime::new());
         }
@@ -559,7 +557,7 @@ impl GenerationEngine {
                 conditioner: same_run_conditioner
                     .as_ref()
                     .map(|(executable, directory)| (executable.as_path(), directory.as_path())),
-                lineage_refs: self.inner.settings.get().lineage_refs,
+                lineage_refs: self.settings().get().lineage_refs,
                 take: index,
                 takes: count,
             },
@@ -1059,7 +1057,7 @@ impl GenerationEngine {
         prompt: String,
         manifest: Manifest,
     ) -> Command {
-        let settings = self.inner.settings.get();
+        let settings = self.settings().get();
         let mut command = self.codex_invocation().command();
         command
             .arg("exec")

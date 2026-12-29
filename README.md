@@ -136,13 +136,21 @@ standard npm, pnpm, Bun, Volta, Cargo, and WinGet locations.
 
 When the app detects a repeating pixel pattern across separate parts of a
 generation, it stores a corrected 16-bit PNG for the canvas, exports, and later
-image edits. The correction follows local pattern strength. Images without a
-detected pattern, already-corrected images, and transparent or translucent pixels
-are left unchanged. Existing board images are checked once in the background.
+image edits. Each color channel is checked separately so a line or texture
+in one part of the picture is less likely to trigger correction elsewhere.
+The adjustment follows local contrast and preserves clipped highlights and
+shadows. At full strength, it also reduces the chance of a grid returning
+when another tool rounds the image to 8 bits per channel.
+Images without a detected pattern, already-corrected images, and
+transparent or translucent pixels are left unchanged. Existing board images
+are checked once in the background.
 Codex keeps raw files in its generated-images directory.
 
-Set `CODEXIMAGE_REINGEST_CONDITIONING=0` to turn conditioning off. Use a value
-between `0` and `1` to reduce its strength.
+Choose **Settings → Image conditioner → Off** to skip correction for edit inputs,
+new generations, and the startup scan. Images saved while off stay unchanged
+when you turn it back on. Turning it off leaves past corrections in place.
+The environment variable `CODEXIMAGE_REINGEST_CONDITIONING=0` overrides the
+setting. Use a value between `0` and `1` to reduce its strength.
 
 ### Reclaim disk space
 

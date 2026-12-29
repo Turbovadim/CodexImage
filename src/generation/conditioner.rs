@@ -1,4 +1,7 @@
-//! Detect and correct repeating pixel-phase artifacts in generated images.
+//! Removes repeating pixel artifacts from generated images. Codex keeps the
+//! originals; the app uses corrected copies for display and edits when enabled.
+
+mod rounding;
 
 use anyhow::{Context, Result, bail};
 use image::{ColorType, DynamicImage, ImageBuffer, ImageFormat, Rgba, RgbaImage};
@@ -14,6 +17,10 @@ const MIN_SIGNAL_RMS: f64 = 0.12;
 const MAX_SIGNAL_RMS: f64 = 2.0;
 /// Independent tile groups must agree to distinguish a pattern from random detail.
 const MIN_PATTERN_CORRELATION: f64 = 0.5;
+const REGIONS_PER_AXIS: usize = 8;
+/// Fraction of regional power that must survive averaging. A line crossing
+/// one row of eight equal regions carries at most 1/8 into the average.
+const MIN_COHERENCE: f64 = 1.0 / 3.0;
 // Local peaks can exceed the image-wide RMS by several times.
 const MAX_PHASE_CORRECTION: f64 = 8.0;
 /// The dominant period is 2 pixels. Weaker components repeat every 4 or 8 pixels.
@@ -192,20 +199,39 @@ struct PatternBand {
 
 impl PatternParts {
     /// Separate frequency bands and compensate for attenuation by the 3x3 high-pass filter.
-    fn split(fold: &PhasePattern) -> Self {
+    fn split(fold: &PhasePattern, regions: &[PhasePattern]) -> Self {
         let mut parts = Self::default();
-        let angle = |frequency: (usize, usize), x: usize, y: usize| {
-            TAU * ((frequency.0 * x + frequency.1 * y) % PERIOD) as f64 / PERIOD as f64
-        };
+        let circle: [_; PERIOD] =
+            std::array::from_fn(|i| (TAU * i as f64 / PERIOD as f64).sin_cos());
         let cells = || (0..PERIOD).flat_map(|y| (0..PERIOD).map(move |x| (x, y)));
         let scale = 1.0 / (PERIOD * PERIOD) as f64;
         for frequency in cells().skip(1) {
-            let (mut real, mut imaginary) = ([0.0; 3], [0.0; 3]);
-            for (x, y) in cells() {
-                let (sin, cos) = angle(frequency, x, y).sin_cos();
-                for (channel, value) in fold[y][x].iter().enumerate() {
-                    real[channel] += value * cos;
-                    imaginary[channel] -= value * sin;
+            let wave_at = |x, y| circle[(frequency.0 * x + frequency.1 * y) % PERIOD];
+            let project = |pattern: &PhasePattern| {
+                let (mut real, mut imaginary) = ([0.0; 3], [0.0; 3]);
+                for (x, y) in cells() {
+                    let (sin, cos) = wave_at(x, y);
+                    for (channel, value) in pattern[y][x].iter().enumerate() {
+                        real[channel] += value * cos;
+                        imaginary[channel] -= value * sin;
+                    }
+                }
+                (real, imaginary)
+            };
+            // Check each frequency and color separately before undoing the
+            // blur. At an eight-pixel period that can amplify noise by 6.8x.
+            let (mut real, mut imaginary) = project(fold);
+            let mut power = [0.0; 3];
+            for (re, im) in regions.iter().map(project) {
+                for c in 0..3 {
+                    power[c] += re[c] * re[c] + im[c] * im[c];
+                }
+            }
+            for c in 0..3 {
+                let signal = real[c] * real[c] + imaginary[c] * imaginary[c];
+                if signal <= MIN_COHERENCE * power[c] / regions.len() as f64 {
+                    real[c] = 0.0;
+                    imaginary[c] = 0.0;
                 }
             }
             let blurred = |index: usize| (PI * index as f64 / PERIOD as f64).cos().powi(2);
@@ -219,7 +245,7 @@ impl PatternParts {
                 &mut parts.detail
             };
             for (x, y) in cells() {
-                let (sin, cos) = angle(frequency, x, y).sin_cos();
+                let (sin, cos) = wave_at(x, y);
                 for channel in 0..3 {
                     let wave = (real[channel] * cos - imaginary[channel] * sin) * scale;
                     band.measured[y][x][channel] += wave;
@@ -243,27 +269,43 @@ impl GainField {
     fn estimate(tiles: &[PhaseSums], columns: usize, rows: usize, pattern: &PatternParts) -> Self {
         let bands = [&pattern.detail.measured, &pattern.period_four.measured];
         let energies = bands.map(|band| dot(band, band));
+        let estimate = |local: PhasePattern| {
+            [0, 1].map(|band| {
+                if energies[band] > f64::EPSILON {
+                    (dot(&local, bands[band]) / energies[band]).clamp(0.0, MAX_GAIN)
+                } else {
+                    0.0
+                }
+            })
+        };
+        let estimates: Vec<_> = tiles
+            .iter()
+            .map(|tile| tile.pattern().map(estimate))
+            .collect();
         let gains = (0..columns * rows)
             .map(|index| {
                 let (row, column) = (index / columns, index % columns);
-                // Pool samples before taking phase means so incomplete edge
-                // tiles contribute without mixing the two frequency bands.
-                let mut local = PhaseSums::default();
-                for near_row in row.saturating_sub(1)..(row + 2).min(rows) {
-                    for near_column in column.saturating_sub(1)..(column + 2).min(columns) {
-                        let kernel = if near_row == row { 2 } else { 1 }
-                            * if near_column == column { 2 } else { 1 };
-                        local.add(&tiles[near_row * columns + near_column], kernel);
+                // A single high-contrast line can dominate an average across
+                // the neighborhood. Use the median of the usable tile fits.
+                let mut samples = [[0.0; 5 * 5]; 2];
+                let mut count = 0;
+                // Only immediate neighbors may fill in a missing estimate.
+                let radius = if estimates[index].is_some() { 2 } else { 1 };
+                let xs = column.saturating_sub(radius)..(column + radius + 1).min(columns);
+                for y in row.saturating_sub(radius)..(row + radius + 1).min(rows) {
+                    let line = &estimates[y * columns..][xs.clone()];
+                    for gain in line.iter().flatten() {
+                        samples[0][count] = gain[0];
+                        samples[1][count] = gain[1];
+                        count += 1;
                     }
                 }
-                local.pattern().map_or([0.0; 2], |local| {
-                    [0, 1].map(|band| {
-                        if energies[band] > f64::EPSILON {
-                            (dot(&local, bands[band]) / energies[band]).clamp(0.0, MAX_GAIN)
-                        } else {
-                            0.0
-                        }
-                    })
+                if count == 0 {
+                    return [0.0; 2];
+                }
+                samples.map(|mut band| {
+                    band[..count].sort_unstable_by(f64::total_cmp);
+                    band[(count - 1) / 2]
                 })
             })
             .collect();
@@ -303,7 +345,7 @@ struct PhaseSums {
 }
 
 impl PhaseSums {
-    fn add(&mut self, other: &Self, weight: u32) {
+    fn add(&mut self, other: &Self) {
         for (sum, other_sum) in self
             .sums
             .iter_mut()
@@ -311,7 +353,7 @@ impl PhaseSums {
             .flatten()
             .zip(other.sums.iter().flatten().flatten())
         {
-            *sum += other_sum * f64::from(weight);
+            *sum += other_sum;
         }
         for (count, other_count) in self
             .counts
@@ -319,7 +361,7 @@ impl PhaseSums {
             .flatten()
             .zip(other.counts.iter().flatten())
         {
-            *count += other_count * weight;
+            *count += other_count;
         }
     }
 
@@ -370,8 +412,10 @@ fn patterns_agree(first: &PhasePattern, second: &PhasePattern) -> bool {
 /// and fall within the expected range of amplitudes.
 fn detect_phase_artifact(image: &RgbaImage) -> Option<PhaseArtifact> {
     let initial = estimate_phase_artifact(image, None)?;
-    // Refit with a corrected edge mask to avoid rejecting one phase more often.
-    Some(estimate_phase_artifact(image, Some(&initial)).unwrap_or(initial))
+    // The pattern pushes some real edges across the rejection threshold on
+    // one pixel phase more than another, biasing the first estimate. Refit
+    // from the original pixels with an edge mask that accounts for it.
+    estimate_phase_artifact(image, Some(&initial))
 }
 
 fn estimate_phase_artifact(
@@ -436,35 +480,75 @@ fn estimate_phase_artifact(
         }
     }
 
+    let pattern = estimate_pattern(&tiles, columns, rows)?;
+    let gains = GainField::estimate(&tiles, columns, rows, &pattern);
+    Some(PhaseArtifact { pattern, gains })
+}
+
+fn estimate_pattern(tiles: &[PhaseSums], columns: usize, rows: usize) -> Option<PatternParts> {
     let mut groups = [PhaseSums::default(), PhaseSums::default()];
     for (index, tile) in tiles.iter().enumerate() {
-        groups[(index / columns + index % columns) % 2].add(tile, 1);
+        groups[(index / columns + index % columns) % 2].add(tile);
     }
     let (first, second) = (groups[0].pattern()?, groups[1].pattern()?);
     if !patterns_agree(&first, &second) {
         return None;
     }
     let [mut total, other] = groups;
-    total.add(&other, 1);
+    total.add(&other);
     let fold = total.pattern()?;
-    let energy = dot(&fold, &fold);
-    let signal_rms = (energy / (PERIOD * PERIOD * 3) as f64).sqrt();
-    if !(MIN_SIGNAL_RMS..=MAX_SIGNAL_RMS).contains(&signal_rms) {
+    let rms = |energy: f64| (energy / (PERIOD * PERIOD * 3) as f64).sqrt();
+    if !(MIN_SIGNAL_RMS..=MAX_SIGNAL_RMS).contains(&rms(dot(&fold, &fold))) {
         return None;
     }
 
-    let mut pattern = PatternParts::split(&fold);
-    let (first, second) = (PatternParts::split(&first), PatternParts::split(&second));
-    // A strong band must not authorize subtraction of noise in the other one.
-    if !patterns_agree(&first.detail.measured, &second.detail.measured) {
-        pattern.detail = PatternBand::default();
+    // Both alternating tile groups can see the same long edge. Contiguous
+    // regions give an independent check on how widely each wave repeats.
+    let mut regions = vec![PhaseSums::default(); REGIONS_PER_AXIS * REGIONS_PER_AXIS];
+    for (index, tile) in tiles.iter().enumerate() {
+        let x = index % columns * REGIONS_PER_AXIS / columns;
+        let y = index / columns * REGIONS_PER_AXIS / rows;
+        regions[y * REGIONS_PER_AXIS + x].add(tile);
     }
-    if !patterns_agree(&first.period_four.measured, &second.period_four.measured) {
-        pattern.period_four = PatternBand::default();
+    let regions: Vec<_> = regions.iter().filter_map(PhaseSums::pattern).collect();
+    if regions.len() < 2 {
+        return None;
     }
-    let gains = GainField::estimate(&tiles, columns, rows, &pattern);
+    let pattern = PatternParts::split(&fold, &regions);
+    let detail = &pattern.detail.measured;
+    let four = &pattern.period_four.measured;
+    let retained = rms(dot(detail, detail) + dot(four, four));
+    (retained >= MIN_SIGNAL_RMS).then_some(pattern)
+}
 
-    Some(PhaseArtifact { pattern, gains })
+/// Interpolation can carry a neighbor's correction into flat color or a
+/// smooth ramp. Check the second differences at half-periods of the waves
+/// we remove, stopping as soon as the local contrast supports the change.
+fn limit_correction(image: &RgbaImage, x: u32, y: u32, channel: usize, correction: f64) -> f64 {
+    let value = f64::from(image.get_pixel(x, y)[channel]);
+    // Keep clipped highlights and shadows intact in each channel.
+    let limit = MAX_PHASE_CORRECTION.min(value).min(255.0 - value);
+    let correction = correction.clamp(-limit, limit);
+    let sample = |x, y| {
+        let pixel = image.get_pixel(x, y);
+        if pixel[3] == 255 {
+            f64::from(pixel[channel])
+        } else {
+            value
+        }
+    };
+    let mut contrast = 0.0_f64;
+    for d in [1, 2, 4] {
+        let horizontal = sample(x.saturating_sub(d), y) + sample((x + d).min(image.width() - 1), y);
+        let vertical = sample(x, y.saturating_sub(d)) + sample(x, (y + d).min(image.height() - 1));
+        contrast = contrast
+            .max((2.0 * value - horizontal).abs())
+            .max((2.0 * value - vertical).abs());
+        if contrast >= correction.abs() {
+            return correction;
+        }
+    }
+    correction.clamp(-contrast, contrast)
 }
 
 fn subtract_phase_artifact(
@@ -472,7 +556,7 @@ fn subtract_phase_artifact(
     artifact: &PhaseArtifact,
     strength: f64,
 ) -> Rgba16Image {
-    Rgba16Image::from_fn(image.width(), image.height(), |x, y| {
+    let mut output = Rgba16Image::from_fn(image.width(), image.height(), |x, y| {
         let source = image.get_pixel(x, y).0;
         if source[3] != 255 {
             return Rgba(source.map(|value| u16::from(value) * 257));
@@ -482,10 +566,10 @@ fn subtract_phase_artifact(
         let period_four = artifact.pattern.period_four.scaled[phase_y][phase_x];
         let [gain, period_four_gain] = artifact.gains.at(x, y);
         let correct = |channel: usize| {
-            let correction = (scaled[channel] * gain + period_four[channel] * period_four_gain)
-                .clamp(-MAX_PHASE_CORRECTION, MAX_PHASE_CORRECTION)
-                * strength;
-            ((f64::from(source[channel]) - correction).clamp(0.0, 255.0) * 257.0).round() as u16
+            let value = f64::from(source[channel]);
+            let change = scaled[channel] * gain + period_four[channel] * period_four_gain;
+            let correction = limit_correction(image, x, y, channel, change);
+            ((value - correction * strength) * 257.0).round() as u16
         };
         Rgba([
             correct(0),
@@ -493,7 +577,11 @@ fn subtract_phase_artifact(
             correct(2),
             u16::from(source[3]) * 257,
         ])
-    })
+    });
+    if strength == 1.0 {
+        rounding::balance(&mut output);
+    }
+    output
 }
 
 #[cfg(test)]
@@ -532,6 +620,51 @@ mod tests {
             Rgba([value, value, value, 255])
         });
         assert!(detect_phase_artifact(&image).is_none());
+    }
+
+    #[test]
+    fn a_single_line_is_not_a_repeating_grid() {
+        // A thin line below the edge cutoff crosses both alternating tile groups.
+        let image = RgbaImage::from_fn(256, 256, |_, y| {
+            let value = if y == 85 { 168 } else { 120 };
+            Rgba([value, value, value, 255])
+        });
+        assert!(detect_phase_artifact(&image).is_none());
+    }
+
+    #[test]
+    fn a_real_grid_in_one_channel_does_not_authorize_removing_a_line_in_another() {
+        let image = RgbaImage::from_fn(256, 256, |_, y| {
+            let red = if y % 2 == 0 { 127 } else { 129 };
+            let green = if y == 85 { 168 } else { 120 };
+            Rgba([red, green, 96, 255])
+        });
+        let artifact = detect_phase_artifact(&image).unwrap();
+        let output = subtract_phase_artifact(&image, &artifact, 1.0);
+        for (x, y, pixel) in output.enumerate_pixels() {
+            assert_eq!(pixel[0], 128 * 257);
+            assert_eq!(pixel[1], u16::from(image.get_pixel(x, y)[1]) * 257);
+        }
+    }
+
+    #[test]
+    fn neighboring_texture_does_not_print_a_grid_on_flat_colors_or_ramps() {
+        let image = RgbaImage::from_fn(256, 128, |x, y| {
+            if (112..144).contains(&x) {
+                Rgba([0, 255, y as u8 + 50, 255])
+            } else {
+                let value = if y % 2 == 0 { 126 } else { 130 };
+                Rgba([value, value, value, 255])
+            }
+        });
+        let artifact = detect_phase_artifact(&image).unwrap();
+        let output = subtract_phase_artifact(&image, &artifact, 1.0);
+        for y in 4..124 {
+            for x in 116..140 {
+                let original = image.get_pixel(x, y).0.map(|v| u16::from(v) * 257);
+                assert_eq!(output.get_pixel(x, y).0, original);
+            }
+        }
     }
 
     fn noise_image(size: u32) -> RgbaImage {
@@ -698,6 +831,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn weak_grid_stays_removed_after_rounding_to_eight_bits() {
+        // A grid averaging one third of an 8-bit level. Simply rounding each
+        // correction to the nearest integer loses most of the correction.
+        let mut state = 17_u32;
+        let image = RgbaImage::from_fn(256, 256, |x, _| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let offset = if !state.is_multiple_of(3) {
+                0
+            } else if x % 2 == 0 {
+                1
+            } else {
+                -1
+            };
+            let value = (120 + (state % 9) as i32 / 3 + offset) as u8;
+            Rgba([value, value, value, 255])
+        });
+        let artifact = detect_phase_artifact(&image).unwrap();
+        let output = subtract_phase_artifact(&image, &artifact, 1.0);
+        let mut precise = 0_i64;
+        let mut rounded = 0_i64;
+        for (x, _, pixel) in output.enumerate_pixels() {
+            let sign = if x % 2 == 0 { 1 } else { -1 };
+            precise += sign * i64::from(pixel[0]);
+            rounded += sign * ((i64::from(pixel[0]) + 128) / 257);
+        }
+        let count = f64::from(image.width() * image.height());
+        assert!(precise.abs() as f64 / 257.0 / count < 0.03);
+        let amplitude = rounded.abs() as f64 / count;
+        assert!(amplitude < 0.08, "8-bit lattice amplitude {amplitude}");
     }
 
     #[test]

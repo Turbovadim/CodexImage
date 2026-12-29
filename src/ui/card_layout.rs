@@ -356,6 +356,7 @@ mod tests {
             finished_at: None,
             usage: None,
             chat: Vec::new(),
+            previous_chats: Vec::new(),
         }
     }
 

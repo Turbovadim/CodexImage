@@ -80,6 +80,9 @@ pub struct BoardNode {
     /// Card messages, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<ChatMessage>,
+    /// Inactive conversations, most recently used first. Only chat goes into the prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_chats: Vec<Vec<ChatMessage>>,
 }
 
 fn default_aspect() -> String {
@@ -87,6 +90,18 @@ fn default_aspect() -> String {
 }
 
 impl BoardNode {
+    pub fn switch_chat(&mut self, previous: Option<usize>) {
+        let next = match previous {
+            Some(index) if index < self.previous_chats.len() => self.previous_chats.remove(index),
+            Some(_) => return,
+            None => Vec::new(),
+        };
+        let old = std::mem::replace(&mut self.chat, next);
+        if !old.is_empty() {
+            self.previous_chats.insert(0, old);
+        }
+    }
+
     /// All stored images the node needs, including previous takes and shared inputs.
     pub fn image_urls(&self) -> impl Iterator<Item = &String> {
         self.images

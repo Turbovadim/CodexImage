@@ -29,6 +29,7 @@ fn node(id: &str, parent: Option<&str>, created_at: i64) -> BoardNode {
         finished_at: None,
         usage: Some(BTreeMap::new()),
         chat: vec![],
+        previous_chats: vec![],
     }
 }
 

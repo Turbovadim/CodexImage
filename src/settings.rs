@@ -17,6 +17,7 @@ pub struct SettingsData {
     pub reasoning_effort: String,
     /// Earlier reference images, newest first. Zero keeps only the image being edited.
     pub lineage_refs: usize,
+    pub conditioner: bool,
 }
 
 impl Default for SettingsData {
@@ -25,6 +26,7 @@ impl Default for SettingsData {
             model: String::new(),
             reasoning_effort: String::new(),
             lineage_refs: 3,
+            conditioner: true,
         }
     }
 }
@@ -77,6 +79,10 @@ impl Settings {
         self.data.read().clone()
     }
 
+    pub(crate) fn conditioner_enabled(&self) -> bool {
+        self.data.read().conditioner && crate::generation::conditioner::enabled()
+    }
+
     /// Save settings synchronously so callers see write errors immediately.
     pub fn update(&self, change: impl FnOnce(&mut SettingsData)) -> Result<()> {
         let snapshot = {
@@ -105,6 +111,7 @@ mod tests {
                 data.model = "  gpt-5.1-codex  ".into();
                 data.reasoning_effort = "HIGH".into();
                 data.lineage_refs = 99;
+                data.conditioner = false;
             })
             .unwrap();
 
@@ -112,6 +119,7 @@ mod tests {
         assert_eq!(reloaded.model, "gpt-5.1-codex");
         assert_eq!(reloaded.reasoning_effort, "high");
         assert_eq!(reloaded.lineage_refs, MAX_LINEAGE_REFS);
+        assert!(!reloaded.conditioner);
 
         let settings = Settings::load(directory.path().join("other.json"));
         settings

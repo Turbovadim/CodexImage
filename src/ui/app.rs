@@ -102,6 +102,9 @@ pub(super) struct AppView {
     board_rows_task: Option<Task<()>>,
     pub(super) gallery_rows: Arc<Vec<GalleryRow>>,
     pub(super) chat_rows: Arc<Vec<ChatMessage>>,
+    pub(super) show_chat_history: bool,
+    pub(super) chat_focus: FocusHandle,
+    pub(super) chat_selection: Option<super::chat::Selection>,
     pub(super) codex_models: Arc<Vec<CodexModel>>,
     pub(super) codex_models_task: Option<Task<()>>,
     pub(super) storage: StorageStatus,
@@ -317,6 +320,9 @@ impl AppView {
             board_rows_task: None,
             gallery_rows: Arc::new(Vec::new()),
             chat_rows: Arc::new(Vec::new()),
+            show_chat_history: false,
+            chat_focus: cx.focus_handle(),
+            chat_selection: None,
             codex_models: Arc::new(Vec::new()),
             codex_models_task: None,
             storage: StorageStatus::Idle,
@@ -544,6 +550,9 @@ impl AppView {
                 .node(node_id)
                 .map(|node| node.chat.clone())
                 .unwrap_or_default();
+            if !messages.starts_with(&self.chat_rows) {
+                self.chat_selection = None;
+            }
             self.chat_rows = Arc::new(messages);
             sync_list(&self.chat_list_state, self.chat_rows.len());
             return;

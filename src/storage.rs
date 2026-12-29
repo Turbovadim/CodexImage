@@ -42,6 +42,7 @@ pub enum RepositoryEvent {
 
 #[derive(Clone)]
 pub struct Repository {
+    pub(crate) settings: crate::settings::Settings,
     inner: Arc<RwLock<RepositoryState>>,
     paths: Arc<DataPaths>,
     events: async_channel::Sender<RepositoryEvent>,
@@ -183,6 +184,7 @@ impl Repository {
             writer::CleanupWorker::spawn().context("failed to start storage cleanup worker")?,
         );
         Ok(Self {
+            settings: crate::settings::Settings::load(paths.root.join("settings.json")),
             inner: state,
             paths,
             events,
@@ -386,6 +388,7 @@ impl Repository {
                 finished_at: None,
                 usage: None,
                 chat: Vec::new(),
+                previous_chats: Vec::new(),
             })
             .collect();
         let mut state = self.inner.write();
@@ -613,7 +616,7 @@ impl Repository {
 
     /// Condition older images in place once per image.
     pub fn condition_existing_generated_images(&self) {
-        if !crate::generation::conditioner::enabled() {
+        if !self.settings.conditioner_enabled() {
             return;
         }
         let candidates = {
@@ -632,6 +635,9 @@ impl Repository {
 
         let mut rewritten = false;
         for (board_id, url) in candidates {
+            if !self.settings.conditioner_enabled() {
+                break;
+            }
             rewritten |= self
                 .condition_existing_generated_image(&board_id, &url)
                 .unwrap_or(false);
@@ -805,14 +811,18 @@ impl Repository {
         let marker = self.conditioning_marker_path(board_id, &destination)?;
         let result = (|| -> Result<String> {
             // Codex retains the original in its generated-images directory.
-            let applied =
-                crate::generation::conditioner::condition_generated_image(source, &destination)?;
+            let enabled = self.settings.conditioner_enabled();
+            let applied = enabled
+                && crate::generation::conditioner::condition_generated_image(source, &destination)?;
             if !applied {
                 fs::copy(source, &destination)?;
             }
             let size = create_thumbnail(&destination)?;
-            if crate::generation::conditioner::enabled() {
+            if enabled {
                 write_marker(&marker, b"conditioned-v1\n")?;
+            } else {
+                // A later startup sweep must respect the choice made at import.
+                write_marker(&marker, b"skipped\n")?;
             }
             let url = format!("/images/{board_id}/{name}");
             self.record_image_sizes(board_id, [(url.clone(), size)]);
@@ -1280,6 +1290,7 @@ mod tests {
             finished_at: None,
             usage: None,
             chat: Vec::new(),
+            previous_chats: Vec::new(),
         }
     }
 
@@ -1631,6 +1642,30 @@ mod tests {
         assert_eq!(image::open(&stored).unwrap().color(), ColorType::Rgba16);
         let thumbnail = super::thumbnail_path_for(&stored).unwrap();
         assert_eq!(image::open(thumbnail).unwrap().color(), ColorType::Rgba8);
+    }
+
+    #[test]
+    fn disabling_conditioning_preserves_generated_bytes_after_reenabling() {
+        let directory = TempDir::new().unwrap();
+        let (repository, _) = repository(&directory);
+        let board = repository.create_board().unwrap();
+        let source = directory.path().join("generated/source.png");
+        save_patterned_image(&source);
+        let settings = crate::generation::GenerationEngine::new(repository.clone()).settings();
+        settings.update(|data| data.conditioner = false).unwrap();
+        let url = repository.import_generated(&board.id, &source).unwrap();
+        let stored = repository.image_path(&board.id, &url).unwrap();
+
+        settings.update(|data| data.conditioner = true).unwrap();
+        assert!(
+            !repository
+                .condition_existing_generated_image(&board.id, &url)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(stored).unwrap(),
+            std::fs::read(source).unwrap()
+        );
     }
 
     #[test]
