@@ -34,9 +34,7 @@ impl Rect {
     }
 }
 
-/// Lays the board out as a top-down tree: every node sits below its parent,
-/// centred over the band its subtree occupies. Nodes the user dragged keep
-/// their stored position and automatic siblings are pushed aside to avoid them.
+/// Lay out a top-down tree around pinned cards, centering parents over their subtrees.
 pub fn compute_layout(
     nodes: &[BoardNode],
     heights: &HashMap<String, f32>,
@@ -91,8 +89,7 @@ pub(crate) fn compute_positions(
         .filter(|&node| tree.manual[node].is_some() && tree.positions[node].is_some())
         .map(|node| tree.rect(node))
         .collect();
-    // Automatic subtrees already have disjoint horizontal bands and children
-    // start a full gap below their parent. Only pins can break that spacing.
+    // Only pinned cards can break the spacing between automatic subtrees.
     if occupied.is_empty() {
         return tree.positions;
     }
@@ -111,10 +108,8 @@ pub fn row_width(count: usize) -> f32 {
 /// Finds the free spot nearest `anchor` for a block of `width` by `height`.
 /// `occupied` holds the position and height of every card on the canvas.
 ///
-/// The nearest free spot always touches the anchor or sits one gap away from
-/// an existing card, so only those rows and columns are tried. Vertical
-/// distance counts double: a spot in the anchor's row beats one a row away
-/// unless it is more than twice as far.
+/// Candidate positions align with the anchor or a card edge plus the gap.
+/// Vertical distance has twice the weight of horizontal distance.
 pub fn free_spot_near(
     anchor: Position,
     width: f32,
@@ -122,15 +117,14 @@ pub fn free_spot_near(
     occupied: &[(Position, f32)],
 ) -> Position {
     const ROW_BIAS: f32 = 2.0;
-    let cards: Vec<Rect> = occupied
-        .iter()
-        .map(|(position, height)| Rect {
+    let cards = || {
+        occupied.iter().map(|(position, height)| Rect {
             x: position.x,
             y: position.y,
             right: position.x + CARD_WIDTH,
             bottom: position.y + height,
         })
-        .collect();
+    };
     let block = |x: f32, y: f32| Rect {
         x,
         y,
@@ -138,19 +132,13 @@ pub fn free_spot_near(
         bottom: y + height,
     };
 
-    if !cards
-        .iter()
-        .any(|card| block(anchor.x, anchor.y).overlaps(*card))
-    {
+    let anchored = block(anchor.x, anchor.y);
+    if !cards().any(|card| anchored.overlaps(card)) {
         return anchor;
     }
-    // Pinned rows often repeat the same two candidates hundreds of times.
-    // Keep the original iteration order for ties.
-    let rows = std::iter::once(anchor.y).chain(
-        cards
-            .iter()
-            .flat_map(|card| [card.bottom + V_GAP, card.y - V_GAP - height]),
-    );
+    // Deduplicate candidates without changing the order used to break ties.
+    let rows = std::iter::once(anchor.y)
+        .chain(cards().flat_map(|card| [card.bottom + V_GAP, card.y - V_GAP - height]));
     let mut seen = HashSet::new();
     let mut in_row = Vec::new();
     let mut columns = Vec::new();
@@ -162,7 +150,7 @@ pub fn free_spot_near(
             continue;
         }
         in_row.clear();
-        in_row.extend(cards.iter().copied().filter(|card| {
+        in_row.extend(cards().filter(|card| {
             y < card.bottom + OVERLAP_MARGIN && y + height > card.y - OVERLAP_MARGIN
         }));
         columns.clear();
@@ -176,13 +164,17 @@ pub fn free_spot_near(
         // ends, the last also reaches furthest right.
         in_row.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         for &x in &columns {
-            let cost = (x - anchor.x).hypot(row_cost);
-            if cost >= best_cost {
+            let dx = x - anchor.x;
+            if dx.abs() >= best_cost {
                 continue;
             }
             let candidate = block(x, y);
             let end = in_row.partition_point(|card| candidate.right > card.x - OVERLAP_MARGIN);
-            if end == 0 || !candidate.overlaps(in_row[end - 1]) {
+            if end > 0 && candidate.overlaps(in_row[end - 1]) {
+                continue;
+            }
+            let cost = dx.hypot(row_cost);
+            if cost < best_cost {
                 best = Position { x, y };
                 best_cost = cost;
             }
@@ -264,8 +256,7 @@ impl Tree {
         }
     }
 
-    /// Records how wide each subtree is, ignoring manually placed children
-    /// because they are not part of their parent's band.
+    /// Pinned children do not contribute to the parent's band width.
     fn measure(&mut self, node: usize) -> f32 {
         if self.visiting[node] {
             return CARD_WIDTH;
@@ -293,8 +284,6 @@ impl Tree {
         width
     }
 
-    /// Centres `node` in the band starting at `band_x`, then lays its children
-    /// out as a row underneath it.
     fn place(&mut self, node: usize, band_x: f32, y: f32) {
         if self.visiting[node] {
             return;
@@ -328,10 +317,8 @@ impl Tree {
         self.visiting[node] = false;
     }
 
-    /// Nudges automatically placed subtrees sideways until they no longer
-    /// collide with anything already laid down. The first hit picks whichever
-    /// direction moves the subtree less; later hits keep that direction so the
-    /// subtree cannot oscillate between two neighbours forever.
+    /// Choose the smaller initial displacement, then keep that direction
+    /// to prevent oscillation between neighbors.
     fn separate(&mut self, node: usize, occupied: &mut Vec<Rect>) {
         if self.visiting[node] {
             return;
@@ -466,7 +453,6 @@ mod tests {
 
         assert_eq!(free_spot_near(anchor, CARD_WIDTH, 400., &[]), anchor);
 
-        // Packed to the right, free on the left: left wins.
         let row = [at(0., 0.), at(COLUMN_STEP, 0.), at(COLUMN_STEP * 2., 0.)];
         assert_eq!(
             free_spot_near(anchor, CARD_WIDTH, 400., &row),
@@ -476,7 +462,6 @@ mod tests {
             }
         );
 
-        // Neighbours off the column grid still get a snug fit.
         let uneven = [at(0., 0.), at(450., 0.)];
         assert_eq!(
             free_spot_near(anchor, CARD_WIDTH, 400., &uneven),
@@ -486,7 +471,6 @@ mod tests {
             }
         );
 
-        // A long packed row sends the card to the row below instead of far away.
         let long: Vec<_> = (-6..=6).map(|i| at(COLUMN_STEP * i as f32, 0.)).collect();
         assert_eq!(
             free_spot_near(anchor, CARD_WIDTH, 400., &long),
@@ -496,7 +480,6 @@ mod tests {
             }
         );
 
-        // A row of three cards is placed as one block.
         let spot = free_spot_near(anchor, row_width(3), 400., &[at(0., 0.)]);
         assert_eq!(
             spot,

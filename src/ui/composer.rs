@@ -1,10 +1,6 @@
-//! The prompt composer with its attachments, plus the header, gallery button,
-//! and the empty-board welcome screen.
-
-use super::app::AppView;
-use super::app::Overlay;
+use super::app::{AppView, Overlay};
 use super::icons::{Icon, icon};
-use super::input::TextInputEvent;
+use super::input::{EditKind, TextInputEvent};
 use super::keymap::{
     AddAttachment, FocusPrompt, Generate, OpenBoards, ToggleGallery, platform_shortcut,
 };
@@ -25,9 +21,7 @@ use uuid::Uuid;
 
 pub(super) const ASPECTS: &[&str] = &["auto", "1:1", "16:9", "9:16", "4:3", "3:4"];
 
-/// The app's standard control: an icon and a label on a soft filled chip whose
-/// icon picks up the accent colour on hover. Disabled chips dim and ignore the
-/// pointer; callers only attach click handlers to enabled ones.
+/// Only attach click handlers to enabled chips.
 pub(super) fn chip(
     id: &'static str,
     glyph: Icon,
@@ -72,15 +66,53 @@ pub(super) fn chip(
         .when(!enabled, |chip| chip.opacity(0.5).cursor_default())
 }
 
-pub(super) const SAMPLES: &[&str] = &[
-    "A cozy cabin in a snowy forest at dusk, warm light in the windows",
-    "Isometric illustration of a tiny home office, pastel palette",
-    "Logo concept for a coffee brand called \"Ember\", minimal, flat",
-    "Studio photo of a perfume bottle on black marble, dramatic lighting",
+const SAMPLES: &[(&str, Icon, &str, &str)] = &[
+    (
+        "sample-0",
+        Icon::Pencil,
+        "Paint a winter cabin",
+        "Paint a snowy pine forest at dusk in watercolor, with warm light spilling from a cabin window.",
+    ),
+    (
+        "sample-1",
+        Icon::Boards,
+        "Illustrate a studio",
+        "Draw an isometric miniature artist’s studio with pastel walls, a skylight and a desk covered in sketches.",
+    ),
+    (
+        "sample-2",
+        Icon::Sparkles,
+        "Design a logo",
+        "Design a two-color logo for Ember Coffee. Combine a coffee bean and a flame in a single simple mark.",
+    ),
+    (
+        "sample-3",
+        Icon::Gallery,
+        "Stage a product photo",
+        "Photograph an amber perfume bottle on black marble, lit by a narrow beam of afternoon sun.",
+    ),
 ];
 
-/// Persists clipboard image bytes without blocking GPUI's application thread.
-/// On a partial failure, removes every temporary file from this paste batch.
+fn shortcut_hint(key: &'static str, action: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(theme::dim())
+        .child(
+            div()
+                .rounded_md()
+                .bg(theme::hover())
+                .px_1()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::ink())
+                .child(key),
+        )
+        .child(action)
+}
+
+/// A failed paste removes all temporary files from that batch.
 fn save_pending_clipboard_images(
     directory: PathBuf,
     images: Arc<[Image]>,
@@ -113,16 +145,13 @@ fn save_pending_clipboard_images(
     Ok(paths)
 }
 
-/// A reference image thumbnail with its remove button, as shown in the
-/// composer and the prompt editor.
 pub(super) fn attachment_thumb(
     id: String,
-    path: PathBuf,
+    path: impl Into<gpui::ImageSource>,
     removable: bool,
     on_remove: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    // A block parent lets the image's aspect ratio override its height; as a
-    // flex item it keeps the requested square.
+    // Flex sizing keeps non-square images inside the square thumbnail.
     div()
         .relative()
         .flex()
@@ -155,7 +184,6 @@ pub(super) fn attachment_thumb(
                     theme::faint()
                 }))
                 .when(removable, |remove| {
-                    // The badge overlaps the photo, so hover stays opaque.
                     remove
                         .cursor_pointer()
                         .hover(|style| style.border_color(theme::danger()))
@@ -172,9 +200,6 @@ pub(super) struct ComposerTarget {
     pub(super) source_image: Option<String>,
 }
 
-/// A button inside a floating action bar: an icon, optionally with a label,
-/// on a transparent face that lights up on hover. Icon-only buttons rely on
-/// their tooltip for a name.
 pub(super) fn bar_button(
     id: &'static str,
     glyph: Icon,
@@ -214,7 +239,6 @@ pub(super) fn bar_button(
         .into_any_element()
 }
 
-/// A thin vertical rule separating groups in a floating action bar.
 pub(super) fn bar_divider() -> AnyElement {
     div()
         .w(px(1.))
@@ -225,9 +249,7 @@ pub(super) fn bar_divider() -> AnyElement {
 }
 
 impl AppView {
-    /// Makes `target` take dropped files as attachments, outlined while a drag
-    /// hovers it. Occluding surfaces need this themselves: a drop only reaches
-    /// elements whose hitbox is hovered.
+    /// Occluding elements need their own drop handler because they block the canvas hitbox.
     pub(super) fn accept_attachment_drops<E: InteractiveElement>(
         &self,
         target: E,
@@ -280,8 +302,7 @@ impl AppView {
                     })
                     .await;
                     let Some(view) = weak.upgrade() else {
-                        // The app closed after the batch reached disk. Those
-                        // files never became owned attachments, so remove them.
+                        // The view closed before it could take ownership of these files.
                         if let Ok(paths) = result {
                             smol::unblock(move || {
                                 for path in paths {
@@ -296,8 +317,6 @@ impl AppView {
                         view.pending_attachment_writes =
                             view.pending_attachment_writes.saturating_sub(save_count);
                         match result {
-                            // These paths already own reserved slots and came
-                            // from GPUI-decoded clipboard images.
                             Ok(paths) => view.attachment_sink().extend(paths),
                             Err(error) => view.show_error(error, cx),
                         }
@@ -318,8 +337,7 @@ impl AppView {
         if slots == 0 {
             return;
         }
-        // Reserve capacity while checking paths so concurrent drops and
-        // clipboard writes cannot overfill the composer or submit early.
+        // Reserve slots before validation so concurrent drops respect the attachment limit.
         self.pending_attachment_writes += slots;
         let existing = self.attachment_sink().clone();
         cx.spawn(async move |weak, cx| {
@@ -392,9 +410,6 @@ impl AppView {
         .detach();
     }
 
-    /// The reference images being collected: the open prompt editor's when
-    /// there is one, otherwise the composer's. Pastes, drops and the file
-    /// picker all land here.
     fn attachment_sink(&mut self) -> &mut Vec<PathBuf> {
         match &mut self.overlay {
             Overlay::EditNode(edit) => &mut edit.added,
@@ -409,7 +424,6 @@ impl AppView {
         }
     }
 
-    /// Where clipboard images wait until their submission imports them.
     pub(super) fn pending_attachments_dir(&self) -> PathBuf {
         self.engine
             .repository()
@@ -418,8 +432,7 @@ impl AppView {
             .join("pending-attachments")
     }
 
-    /// Deletes the clipboard images among `paths` that were saved for a
-    /// submission; files the user picked from disk are left alone.
+    /// Only delete temporary clipboard copies. Preserve user-selected files.
     pub(super) fn discard_pending_files(&self, paths: Vec<PathBuf>) {
         let pending = self.pending_attachments_dir();
         let paths: Vec<_> = paths
@@ -445,8 +458,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// Removes the attachments consumed by one successful submission while
-    /// preserving any references the user added as it was starting.
+    /// Preserve references added while the submission was in flight.
     fn discard_submitted_attachments(&mut self, submitted: &[PathBuf]) {
         self.attachments.retain(|path| !submitted.contains(path));
         self.discard_pending_files(submitted.to_vec());
@@ -480,8 +492,7 @@ impl AppView {
         let targets = self.targets.clone();
         let submitted_prompt = prompt.clone();
         let submitted_attachments = self.attachments.clone();
-        // A lone target without a chosen image lets storage pick the parent's
-        // images; combined targets always carry one image each.
+        // Storage selects the parent's images for a single unspecified target.
         let source_images = match targets.as_slice() {
             [] => None,
             [target] => target.source_image.clone().map(|image| vec![image]),
@@ -677,13 +688,12 @@ impl AppView {
                         }),
                 )
                 .child(div().flex_1())
-                .when(ready, |row| {
-                    row.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::faint())
-                            .child("↵ generate · ⇧↵ new line"),
-                    )
+                .when(ready && width >= 620., |row| {
+                    row.child(shortcut_hint(platform_shortcut("↩", "Enter"), "Generate"))
+                        .child(shortcut_hint(
+                            platform_shortcut("⇧↩", "Shift+Enter"),
+                            "New line",
+                        ))
                 })
                 .child(
                     div()
@@ -712,13 +722,16 @@ impl AppView {
                         })
                         .tooltip(tip_with_shortcut(
                             if ready {
-                                "Generate · ⇧↵ for a new line"
+                                platform_shortcut(
+                                    "Generate · ⇧↩ for a new line",
+                                    "Generate · Shift+Enter for a new line",
+                                )
                             } else if submission_pending {
                                 "Starting generation"
                             } else {
                                 "Describe an image first"
                             },
-                            Some("↵"),
+                            Some(platform_shortcut("↩", "Enter")),
                         ))
                         .child(icon(Icon::ArrowUp, 16.).text_color(if ready {
                             gpui::white()
@@ -735,51 +748,82 @@ impl AppView {
         composer.into_any_element()
     }
 
+    fn use_sample(&self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.update(cx, |input, cx| {
+            input.replace(0..input.content().len(), prompt, EditKind::Replace, cx);
+        });
+        window.focus(&self.prompt.focus_handle(cx), cx);
+    }
+
     pub(super) fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut samples = div()
-            .mt_4()
+        let samples = div()
+            .mt_5()
             .flex()
             .flex_wrap()
             .justify_center()
             .gap_2()
-            .w(px(600.));
-        for (index, sample) in SAMPLES.iter().enumerate() {
-            let text = (*sample).to_owned();
-            samples = samples.child(
+            .w_full()
+            .children(SAMPLES.iter().map(|&(id, glyph, label, prompt)| {
+                chip(id, glyph, label, true)
+                    .aria_label(format!("Use sample prompt: {prompt}"))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_color(theme::accent()))
+                    .active(|style| style.bg(theme::line()))
+                    .tooltip(tip(prompt))
+                    // Enter must select the focused sample without submitting the draft.
+                    .on_action(cx.listener(move |this, _: &Generate, window, cx| {
+                        this.use_sample(prompt, window, cx);
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.use_sample(prompt, window, cx);
+                    }))
+            }));
+        div()
+            .absolute()
+            .inset_0()
+            .px_5()
+            .pt(px(52.))
+            .pb(px(170.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .text_center()
+            .child(icon(Icon::Gallery, 34.).text_color(theme::accent()))
+            .child(
                 div()
-                    .id(SharedString::from(format!("sample-{index}")))
-                    .role(Role::Button)
-                    .aria_label(format!("Use sample prompt: {sample}"))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme::line())
-                    .px_3()
-                    .py_2()
+                    .mt_2()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child("Create your first image"),
+            )
+            .child(
+                div()
+                    .mt_1()
                     .text_sm()
                     .text_color(theme::dim())
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .border_color(theme::accent().opacity(0.6))
-                            .text_color(theme::ink())
-                    })
-                    .child(*sample)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.prompt
-                            .update(cx, |input, cx| input.set_content(text.clone(), cx));
-                        window.focus(&this.prompt.focus_handle(cx), cx);
-                    })),
-            );
-        }
-        div().absolute().inset_0().pb(px(170.)).flex().flex_col().items_center().justify_center()
-            .child(div().text_size(px(42.)).text_color(theme::accent()).child("❖"))
-            .child(div().mt_2().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::ink()).child("What should we create?"))
-            .child(div().mt_2().w(px(600.)).text_center().text_sm().text_color(theme::dim()).child("Ask for one image or a complete ordered series. Use ×N for parallel takes, then branch, continue, and regenerate on an infinite canvas."))
+                    .child("Describe an image, drop in a reference, or try a sample prompt."),
+            )
             .child(samples)
-            .child(div().mt_5().text_xs().text_color(theme::faint()).child(platform_shortcut(
-                "/ prompt   ⌘K boards   G gallery   F fit view   ⌘0 actual size   Esc cancel",
-                "/ prompt   Ctrl+K boards   G gallery   F fit view   Ctrl+0 actual size   Esc cancel",
-            )))
+            .child(
+                div()
+                    .mt_5()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_4()
+                    .child(shortcut_hint("/", "Focus prompt"))
+                    .child(shortcut_hint(
+                        platform_shortcut("⌘O", "Ctrl+O"),
+                        "Attach image",
+                    ))
+                    .child(shortcut_hint(
+                        platform_shortcut("⌘K", "Ctrl+K"),
+                        "Switch board",
+                    )),
+            )
             .into_any_element()
     }
 
@@ -898,6 +942,23 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_sample_prompt_is_undoable(cx: &mut gpui::TestAppContext) {
+        let (_directory, handle) = crate::ui::test_support::test_window(cx);
+        handle
+            .update(cx, |view, window, cx| {
+                view.prompt
+                    .update(cx, |input, cx| input.set_content("My draft", cx));
+                view.use_sample(SAMPLES[0].3, window, cx);
+                assert_eq!(view.prompt.read(cx).content(), SAMPLES[0].3);
+                view.prompt.update(cx, |input, cx| {
+                    input.undo(&crate::ui::input::Undo, window, cx)
+                });
+                assert_eq!(view.prompt.read(cx).content(), "My draft");
+            })
+            .unwrap();
+    }
 
     #[test]
     fn clipboard_save_honors_reserved_attachment_slots() {

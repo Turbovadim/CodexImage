@@ -1,6 +1,3 @@
-//! Actions that operate on a single board node: branch, combine, edit,
-//! regenerate, duplicate, and delete.
-
 use super::app::AppView;
 use super::app::{NodeEdit, Overlay};
 use super::composer::ComposerTarget;
@@ -17,9 +14,7 @@ use anyhow::Result;
 use gpui::{Context, Focusable, Window};
 
 impl AppView {
-    /// Submission can wait on another import's mutex, so `action` runs off
-    /// the UI thread. `on_success` runs back on it once the engine accepted
-    /// the work; failures surface as a toast.
+    /// An import may hold the submission lock. Run the completion callback on the UI thread.
     pub(super) fn submit_node_action(
         &mut self,
         window: &mut Window,
@@ -55,7 +50,6 @@ impl AppView {
         .detach();
     }
 
-    /// Runs `action` against the open board, reporting any failure as a toast.
     pub(super) fn on_board(
         &mut self,
         cx: &mut Context<Self>,
@@ -116,9 +110,7 @@ impl AppView {
         self.combine_node(&id, image, window, cx);
     }
 
-    /// Adds a card to the composer's targets so the next generation combines
-    /// its image with the others. Every target needs a concrete image, so a
-    /// card without one is skipped.
+    /// Each combined target needs a specific image.
     pub(super) fn combine_node(
         &mut self,
         id: &str,
@@ -159,8 +151,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// The card a keyboard action applies to: the lightbox image when one is
-    /// open, otherwise the hovered card with no particular image.
     fn hovered_or_lightbox_image(&self) -> Option<(String, Option<String>)> {
         if let Overlay::Lightbox(lightbox) = &self.overlay {
             return Some((lightbox.node_id.clone(), Some(lightbox.image.clone())));
@@ -244,7 +234,7 @@ impl AppView {
         let Some(node) = self.node(id).cloned() else {
             return;
         };
-        // A copy of a card that has no images yet will grow once they land.
+        // Reserve space for outputs that have not arrived yet.
         let height = if node.images.is_empty() {
             self.card_height(&node).max(ESTIMATED_CARD_HEIGHT)
         } else {
@@ -272,18 +262,13 @@ impl AppView {
         );
     }
 
-    /// Where a row of `count` new cards gets pinned: the free spot nearest
-    /// `anchor`. New cards are always pinned; left to the tree layout they land
-    /// at the far end of a row and move whenever the tree reflows.
+    /// Pin new cards so subsequent tree layouts preserve their positions.
     pub(super) fn free_position(&self, anchor: Position, count: usize, height: f32) -> (f32, f32) {
         let occupied: Vec<_> = self.canvas_scene.occupied().collect();
         let spot = free_spot_near(anchor, row_width(count), height, &occupied);
         (spot.x, spot.y)
     }
 
-    /// The anchor for `count` cards generated from the composer: centred under
-    /// the parent when branching, otherwise centred in the viewport so a fresh
-    /// generation appears where the user is looking.
     pub(super) fn new_cards_anchor(
         &self,
         parent_id: Option<&str>,
@@ -363,28 +348,14 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        generation::GenerationEngine,
-        storage::{DataPaths, Repository},
-    };
+    use crate::ui::test_support::test_window;
     use gpui::TestAppContext;
     use std::time::Duration;
 
     #[gpui::test]
     async fn pending_submission_leaves_ui_available_and_reports_failure(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let directory = tempfile::tempdir().unwrap();
-        let paths = DataPaths::at(
-            directory.path().to_owned(),
-            directory.path().join("generated"),
-        );
-        let (events, _events) = async_channel::unbounded();
-        let repository = Repository::open_at(paths, events).unwrap();
-        repository.create_board().unwrap();
-        let engine = GenerationEngine::new(repository);
-        let (_events, receiver) = async_channel::unbounded();
-        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
+        let (_directory, handle) = test_window(cx);
         let (release, blocked) = std::sync::mpsc::channel();
         handle
             .update(cx, |view, window, cx| {

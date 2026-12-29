@@ -1,6 +1,3 @@
-//! The per-card conversation: ask Codex what it thinks about one result, with
-//! that card's chain, images, summary, and failure already in the prompt.
-
 use super::app::{AppView, Overlay};
 use super::dialog::{header, panel, present, scrim, title};
 use super::icons::{Icon, icon};
@@ -17,8 +14,6 @@ const PANEL_WIDTH: f32 = 720.;
 const BUBBLE_WIDTH: f32 = 520.;
 const REPLY_WIDTH: f32 = 620.;
 
-/// The user's turns sit in a bubble on the right; Codex answers as plain text
-/// on the left, so long replies read like a page instead of a stack of boxes.
 fn render_message(message: &ChatMessage) -> AnyElement {
     let row = div().w_full().py_2().flex().text_sm();
     match message.role {
@@ -121,7 +116,6 @@ impl AppView {
         };
         let ready = !self.chat_input.read(cx).content().trim().is_empty() && !thinking;
         let focused = self.chat_input.focus_handle(cx).is_focused(window);
-        // One line: line breaks in the prompt would defeat the truncation.
         let prompt: String = node
             .prompt
             .chars()
@@ -140,7 +134,7 @@ impl AppView {
             .items_center()
             .gap(px(10.))
             .children(node.images.first().map(|url| {
-                img(self.sprite_image_path(url))
+                img(self.image_asset(url).sprite)
                     .size(px(26.))
                     .flex_none()
                     .rounded_md()

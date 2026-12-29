@@ -1,6 +1,3 @@
-//! The full-screen image viewer: its zoom and pan state, keyboard navigation
-//! between the images of a board, and the toolbar layered over the image.
-
 use super::app::AppView;
 use super::app::Overlay;
 use super::canvas_view::DragState;
@@ -21,12 +18,10 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 pub(super) const LIGHTBOX_MIN_ZOOM: f32 = 1.;
 
 pub(super) const LIGHTBOX_MAX_ZOOM: f32 = 8.;
-/// The area the image is fitted and panned within.
 fn lightbox_stage_size(window: &Window) -> (f32, f32) {
     let viewport = window.viewport_size();
     (f32::from(viewport.width), f32::from(viewport.height))
@@ -40,17 +35,13 @@ pub(super) struct Lightbox {
     pub(super) pan_y: f32,
     pub(super) pending: Option<LightboxLocation>,
     pub(super) memory: LightboxMemory,
-    /// Previous and next images for both prefetch and the navigation arrows.
-    /// These follow the displayed image, even while a new one is loading.
+    /// Prefetch and navigation follow the displayed image while a new one loads.
     pub(super) neighbors: OnceCell<[Option<String>; 2]>,
-    /// Where the before/after divider sits, as a fraction of the image width.
-    /// `None` while not comparing.
+    /// Divider position as a fraction of image width, or None outside comparison mode.
     pub(super) compare: Option<f32>,
 }
 
-/// Where vertical navigation returns to: the image last shown on each card,
-/// and the card below each card that the user last moved through. Left/right
-/// updates the image memory, so up then down comes back to the swapped image.
+/// Remember the last image and child per card for vertical navigation.
 #[derive(Default)]
 pub(super) struct LightboxMemory {
     last_image: HashMap<String, String>,
@@ -184,7 +175,7 @@ impl Lightbox {
         (self.pan_x, self.pan_y) = self.clamped_pan(viewport_width, viewport_height, image_ratio);
     }
 
-    /// The displayed image's left, top, width and height within the stage.
+    /// Returns (left, top, width, height) in stage coordinates.
     fn image_rect(
         &self,
         viewport_width: f32,
@@ -256,15 +247,10 @@ pub(super) fn lightbox_target(
                 image: images[index as usize].clone(),
             });
         }
-        // Reference images are browsed on their own and never hop cards.
         if node.is_reference(&current.image) {
             return None;
         }
-        // Past the card's edge, only single-image cards hop between each
-        // other. Multi-image cards stay self-contained so left/right never
-        // leaves them, and they are never landed on from a sibling.
-        // Siblings share a parent; top-level cards share having none.
-        // Select the neighboring sort key without sorting all siblings.
+        // Horizontal navigation crosses siblings only between single-image cards.
         if node.images.len() != 1 {
             return None;
         }
@@ -318,7 +304,6 @@ pub(super) fn lightbox_target(
         return None;
     }
 
-    // Return to the card the user last came up from, if it is still below.
     let remembered = memory
         .descent
         .get(&node.id)
@@ -462,8 +447,8 @@ impl AppView {
         };
         let mut load_error = None;
         if let Some(pending) = pending {
-            let resource = Resource::Path(Arc::from(self.display_image_path(&pending.image, true)));
-            match self.image_cache.update(cx, |cache, cx| {
+            let resource = Resource::Path(self.image_asset(&pending.image).original);
+            match self.image_cache.update_for_draw(cx, |cache, cx| {
                 cache.load(&resource, DECODED_LONG_EDGE_CAP, window, cx)
             }) {
                 Some(Ok(image)) if image.frame_count() > 0 => {
@@ -473,8 +458,7 @@ impl AppView {
                 }
                 Some(Ok(_)) => load_error = Some("Image contains no displayable frames".to_owned()),
                 Some(Err(error)) => load_error = Some(format!("Could not load image: {error}")),
-                // Do not fan out more neighbor work while the image the user
-                // explicitly requested is still waiting for a decode slot.
+                // Give the requested image priority over prefetches.
                 None => return,
             }
         }
@@ -494,24 +478,24 @@ impl AppView {
             .iter()
             .flatten()
         {
-            let path = self.display_image_path(image, true);
+            let path = self.image_asset(image).original;
             if previous_path.as_ref() == Some(&path) {
                 continue;
             }
             previous_path = Some(path.clone());
-            let resource = Resource::Path(Arc::from(path));
+            let resource = Resource::Path(path);
             self.image_cache
-                .update(cx, |cache, cx| cache.prefetch(&resource, window, cx));
+                .update_for_draw(cx, |cache, cx| cache.prefetch(&resource, window, cx));
         }
     }
 
-    /// The aspect ratio of the image the lightbox is showing, if it is open.
     fn lightbox_image_ratio(&self) -> Option<f32> {
         let Overlay::Lightbox(lightbox) = &self.overlay else {
             return None;
         };
         Some(
-            self.image_ratios
+            self.images
+                .ratios
                 .get(&lightbox.image)
                 .copied()
                 .unwrap_or(1.),
@@ -535,7 +519,6 @@ impl AppView {
         }
     }
 
-    /// The image the open lightbox image was made from, if it has one.
     fn lightbox_compare_source(&self) -> Option<&str> {
         let Overlay::Lightbox(lightbox) = &self.overlay else {
             return None;
@@ -562,7 +545,6 @@ impl AppView {
         }
     }
 
-    /// While comparing, the divider follows the pointer across the image.
     fn move_compare_divider(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
         let Some(image_ratio) = self.lightbox_image_ratio() else {
             return;
@@ -623,22 +605,20 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = self.display_image_path(&lightbox.image, true);
-        let thumbnail_path = self.display_image_path(&lightbox.image, false);
-        let resource = Resource::Path(Arc::from(path.clone()));
+        let asset = self.image_asset(&lightbox.image);
+        let path = asset.original;
+        let resource = Resource::Path(path.clone());
         let (viewport_width, viewport_height) = lightbox_stage_size(window);
         let image_ratio = normalized_image_ratio(
-            self.image_ratios
+            self.images
+                .ratios
                 .get(&lightbox.image)
                 .copied()
                 .unwrap_or(1.),
         );
         let (image_left, image_top, image_width, image_height) =
             lightbox.image_rect(viewport_width, viewport_height, image_ratio);
-        // Past this displayed size the capped decode would look soft, so ask
-        // for the native pixels. The capped decode (or the thumbnail) stays on
-        // screen until the sharper tier finishes loading. A source that fits
-        // the cap was never downscaled, so its capped decode already is native.
+        // Sources within the decode cap already have native resolution.
         let source_exceeds_cap = self
             .board
             .as_ref()
@@ -649,22 +629,21 @@ impl AppView {
         let native = wants_native
             .then(|| {
                 self.image_cache
-                    .update(cx, |cache, cx| cache.load_full(&resource, window, cx))
+                    .update_for_draw(cx, |cache, cx| cache.load_full(&resource, window, cx))
             })
             .flatten();
         let native = native
             .and_then(Result::ok)
             .filter(|image| image.frame_count() > 0);
-        // Once the native tier is ready, stop touching the capped tier. It is
-        // no longer visible and can then participate in the next LRU trim.
+        // Stop touching the capped image so the cache can evict it.
         let display_image = if let Some(image) = native {
             img(image)
         } else {
-            match self.image_cache.update(cx, |cache, cx| {
+            match self.image_cache.update_for_draw(cx, |cache, cx| {
                 cache.load(&resource, DECODED_LONG_EDGE_CAP, window, cx)
             }) {
                 Some(Ok(image)) if image.frame_count() > 0 => img(image),
-                _ => img(thumbnail_path),
+                _ => img(asset.thumbnail),
             }
         };
         let node = self.node(&lightbox.node_id);
@@ -677,7 +656,7 @@ impl AppView {
         let copy_path = path.clone();
         let save_path = path.clone();
         let open_path = path.clone();
-        let reveal_path = path.clone();
+        let reveal_path = path;
         let branch_node = lightbox.node_id.clone();
         let branch_image = lightbox.image.clone();
         let combine_node = lightbox.node_id.clone();
@@ -695,8 +674,6 @@ impl AppView {
         } else {
             gpui::CursorStyle::Arrow
         };
-        // One floating bar: labelled primary actions, icon-only file actions
-        // (named by their tooltips), then a separate close button.
         let mut actions = div()
             .flex()
             .items_center()
@@ -765,7 +742,7 @@ impl AppView {
                 None,
                 "Save a copy…",
                 None,
-                cx.listener(move |this, _, _, cx| this.save_image(save_path.clone(), cx)),
+                cx.listener(move |this, _, _, cx| this.save_image(save_path.to_path_buf(), cx)),
             ))
             .child(bar_button(
                 "lightbox-open",
@@ -967,10 +944,7 @@ impl AppView {
         root.into_any_element()
     }
 
-    /// The source image under the result, with the result clipped to the right
-    /// of a divider at `split` (a fraction of the image width). The source is
-    /// fitted into the result's frame, so differing aspect ratios still line up
-    /// edge to edge.
+    /// Fit both images to the result's frame, even when their aspect ratios differ.
     fn render_comparison(
         &self,
         result: gpui::Img,
@@ -980,12 +954,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let resource = Resource::Path(Arc::from(self.display_image_path(source, true)));
-        let before = match self.image_cache.update(cx, |cache, cx| {
+        let asset = self.image_asset(source);
+        let resource = Resource::Path(asset.original);
+        let before = match self.image_cache.update_for_draw(cx, |cache, cx| {
             cache.load(&resource, DECODED_LONG_EDGE_CAP, window, cx)
         }) {
             Some(Ok(image)) if image.frame_count() > 0 => img(image),
-            _ => img(self.display_image_path(source, false)),
+            _ => img(asset.thumbnail),
         };
         let (viewport_width, viewport_height) = lightbox_stage_size(window);
         let divider = width * split;
@@ -1050,9 +1025,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Copies the full-resolution original. Originals run to several megabytes,
-    /// so the read (and any PNG conversion) happens off the main thread; only
-    /// the clipboard write, which is a platform call, comes back to it.
+    /// Only the clipboard write requires the UI thread.
     pub(super) fn copy_image(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(format) = image_format_for_path(path) else {
             self.show_error("Unsupported image format", cx);
@@ -1095,8 +1068,7 @@ impl AppView {
     }
 }
 
-/// Reads an image for the clipboard. Most Linux applications only accept
-/// `image/png` pastes, so other formats are converted there.
+/// Linux clipboard clients commonly require image/png.
 fn clipboard_image(path: &Path, format: gpui::ImageFormat) -> anyhow::Result<Image> {
     let bytes = fs::read(path)?;
     if cfg!(target_os = "linux")
@@ -1298,11 +1270,9 @@ mod tests {
         assert_eq!(a1.node_id, "take-a");
         assert_eq!(a1.image, "a-1");
 
-        // Multi-image cards are self-contained: no hop out at the edge.
         assert_eq!(lightbox_target(&board, &memory, &a1, 1, 0), None);
         assert_eq!(lightbox_target(&board, &memory, &a0, -1, 0), None);
 
-        // Single-image siblings hop between each other, skipping multi-image cards.
         let c0 = LightboxLocation {
             node_id: "single-c".into(),
             image: "c-0".into(),
@@ -1315,7 +1285,6 @@ mod tests {
         );
         assert_eq!(lightbox_target(&board, &memory, &c0, -1, 0), None);
 
-        // Vertical moves land on the first image of a multi-image card.
         let parent = lightbox_target(&board, &memory, &a0, 0, -1).expect("parent image");
         assert_eq!(parent.node_id, "root");
         assert_eq!(parent.image, "root-0");
@@ -1323,7 +1292,6 @@ mod tests {
         assert_eq!(descendant.node_id, "descendant");
         assert_eq!(descendant.image, "d-0");
 
-        // Top-level single-image cards are siblings of each other.
         let root_1 = lightbox_target(&board, &memory, &parent, 1, 0).expect("next root image");
         assert_eq!(root_1.image, "root-1");
         assert_eq!(lightbox_target(&board, &memory, &root_1, 1, 0), None);
@@ -1361,7 +1329,6 @@ mod tests {
             lightbox_target(&board, &memory, &at("ref-0"), 1, 0),
             Some(at("ref-1"))
         );
-        // The last reference neither wraps into the outputs nor hops cards.
         assert_eq!(lightbox_target(&board, &memory, &at("ref-1"), 1, 0), None);
         assert_eq!(
             lightbox_target(&board, &memory, &at("out-0"), 1, 0).map(|target| target.node_id),
@@ -1395,19 +1362,15 @@ mod tests {
         memory.remember(&root_1);
         memory.descent.insert("root".into(), "take-b".into());
 
-        // Up lands on the parent's last shown image, not its first.
         assert_eq!(
             lightbox_target(&board, &memory, &b1, 0, -1),
             Some(root_1.clone())
         );
-        // Down returns to the card and image the user came up from, even
-        // though take-a is the first child.
         assert_eq!(
             lightbox_target(&board, &memory, &root_1, 0, 1),
             Some(b1.clone())
         );
 
-        // A stale descent entry falls back to the first child.
         memory.descent.insert("root".into(), "gone".into());
         let fallback = lightbox_target(&board, &memory, &root_1, 0, 1).expect("first child");
         assert_eq!(fallback.node_id, "take-a");

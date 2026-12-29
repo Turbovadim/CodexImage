@@ -37,7 +37,6 @@ actions!(
     ]
 );
 
-/// A destination relative to the cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
     Left,
@@ -52,17 +51,16 @@ pub enum Motion {
     DocumentEnd,
 }
 
-/// Moves the cursor by a [`Motion`], collapsing any selection.
+/// Collapses any active selection.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = codex_image_input, no_json)]
 pub struct Move(pub Motion);
 
-/// Extends the selection by a [`Motion`].
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = codex_image_input, no_json)]
 pub struct Select(pub Motion);
 
-/// Deletes the selection, or from the cursor through a [`Motion`].
+/// Deletes the selection first, otherwise the range covered by the motion.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = codex_image_input, no_json)]
 pub struct Delete(pub Motion);
@@ -86,8 +84,7 @@ pub(super) struct InputSnapshot {
     selection_reversed: bool,
 }
 
-/// A selection drag in progress. One begun by a double or triple click
-/// extends by whole words or lines around the `anchor` it first selected.
+/// Double- and triple-click drags extend the original selection by word or line.
 #[derive(Clone)]
 pub(super) enum Drag {
     Character,
@@ -129,9 +126,7 @@ pub struct TextInput {
     pub(super) undo_stack: Vec<InputSnapshot>,
     pub(super) redo_stack: Vec<InputSnapshot>,
     pub(super) history_group: Option<(EditKind, Instant)>,
-    /// Caret, content length and viewport height the scroll last followed.
-    /// The view only re-follows the caret when one of them changes, so wheel
-    /// scrolling can move away from the caret without snapping back.
+    /// Only follow the caret when this changes, so manual scrolling does not snap back.
     pub(super) revealed: Option<RevealKey>,
 }
 
@@ -302,9 +297,7 @@ impl TextInput {
         }
     }
 
-    /// Every selection change that is not an edit goes through here. Nothing
-    /// repaints when the selection is already there, which a held drag ticking
-    /// against the end of the text relies on.
+    /// Skip unchanged selections during drag autoscroll.
     fn set_selection(
         &mut self,
         selected: Range<usize>,
@@ -349,8 +342,7 @@ impl TextInput {
         );
     }
 
-    /// Replaces `range` with `new_text`, normalized for the mode, and leaves
-    /// the cursor after it. Returns where the inserted text now sits.
+    /// Returns the byte range of the normalized insertion.
     pub(super) fn replace(
         &mut self,
         range: Range<usize>,
@@ -379,8 +371,7 @@ impl TextInput {
         inserted
     }
 
-    /// Shows the caret and restarts its blink, so it stays solid while it is
-    /// being moved. The timer ends itself once the caret stops being drawn.
+    /// Reset the blink on motion and stop the timer when the caret is hidden.
     pub(super) fn restart_caret_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.caret_visible = true;
         self.caret_blink = Some(cx.spawn_in(window, async move |this, cx| {
@@ -412,8 +403,6 @@ impl TextInput {
             return Caret::at(0);
         };
         let mut y = position.y - bounds.top() - px(self.vertical_inset) + px(self.scroll_y);
-        // Inside the editor every point belongs to a line, including the
-        // padding around text shorter than the viewport.
         if position.y >= bounds.top() && position.y < bounds.bottom() {
             y = y
                 .max(px(0.))
@@ -463,9 +452,7 @@ impl TextInput {
         }
     }
 
-    /// Called for every mouse move in the window, so a drag keeps selecting
-    /// after the pointer leaves the editor. While it is held outside, a timer
-    /// keeps extending the selection and the view scrolls after the cursor.
+    /// Dragging outside the editor uses a timer so selection continues while the pointer is still.
     pub(super) fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !event.dragging() {
             self.end_drag();
@@ -539,8 +526,7 @@ impl TextInput {
             ..offset_from_utf16_in(&self.content, range.end)
     }
 
-    /// The range an input-method edit targets: the one it names, else the
-    /// text being composed, else the selection.
+    /// IME edits prefer the explicit range, then the marked text, then the selection.
     fn edit_range(&self, range: Option<Range<usize>>) -> Range<usize> {
         range
             .map(|range| self.range_from_utf16(&range))
@@ -719,7 +705,6 @@ mod tests {
         (input, cx)
     }
 
-    /// A window point inside the glyph that starts at `offset`.
     fn point_in(input: &TextInput, offset: usize) -> Point<Pixels> {
         let bounds = input.last_bounds.unwrap();
         let position = input

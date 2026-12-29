@@ -1,6 +1,4 @@
-//! Console-subsystem companion to the GUI binary. Codex invokes this to
-//! condition a generated image synchronously: a GUI-subsystem process is not
-//! awaited by cmd or PowerShell, and its output would go nowhere.
+//! Windows shells can wait for this console executable and capture its output.
 
 use anyhow::bail;
 

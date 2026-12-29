@@ -1,5 +1,4 @@
-//! Finding the Codex CLI and launching it with a usable PATH, plus the
-//! process-group helpers that let a whole job tree be signalled at once.
+//! Codex executable discovery and process group management.
 
 use std::collections::HashSet;
 use std::env;
@@ -167,9 +166,7 @@ pub fn find_executable_on_path(name: &OsStr, path: &OsStr) -> Option<PathBuf> {
     })
 }
 
-// Windows only launches files whose extension makes them executable, so an
-// extensionless match (npm installs a POSIX shell shim next to `codex.cmd`)
-// must never win over `codex.cmd`.
+// Skip npm's extensionless POSIX shim in favor of `codex.cmd` on Windows.
 fn executable_names(name: &OsStr) -> Vec<OsString> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -285,8 +282,7 @@ pub fn configure_process_group(command: &mut Command) {
 #[cfg(target_os = "windows")]
 pub fn configure_process_group(command: &mut Command) {
     use std::os::windows::process::CommandExt;
-    // Prevent the Codex CLI and taskkill from flashing console windows when
-    // CodexImage itself is built as a GUI executable.
+    // Suppress console windows in GUI builds.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
@@ -319,8 +315,7 @@ pub fn kill_process_group(pid: u32, _: i32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    // Do not block the UI thread. The generation worker owns the Child handle
-    // and will observe its exit, while /T closes every descendant as well.
+    // The worker waits for the child. Keep taskkill off the UI thread.
     let _ = command.spawn();
 }
 
@@ -398,7 +393,6 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let executable = directory.path().join("codex.cmd");
         std::fs::write(&executable, "@echo off\r\n").unwrap();
-        // npm drops an extensionless POSIX shim beside the .cmd shim.
         std::fs::write(directory.path().join("codex"), "#!/bin/sh\n").unwrap();
         let path = std::env::join_paths([directory.path()]).unwrap();
 

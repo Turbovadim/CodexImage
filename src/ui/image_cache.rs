@@ -1,53 +1,29 @@
-//! A weighted image cache for every file-backed image in the application.
-//!
-//! GPUI's default asset cache has no size limit. That is unsafe for an image
-//! browser because each compressed file becomes a full BGRA buffer after it is
-//! decoded. This cache owns its decode tasks and releases both their CPU
-//! buffers and GPU atlas entries when the decoded-byte budget is exceeded.
+//! Decoded images and card sprites share an eviction policy based on decoded bytes and item count.
 
 use gpui::{
     App, Asset, Context, Entity, EntityId, Image, ImageCache, ImageCacheError, ImgResourceLoader,
     RenderImage, Resource, Task, WeakEntity, Window,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
-use std::hash::Hash;
 use std::sync::Arc;
 
-// Each decoded buffer normally also has a BGRA copy in the Metal atlas. Keep
-// the CPU-side limits low enough that the combined unified-memory footprint
-// remains well below half a gigabyte.
+// The GPU atlas may hold a second copy of each decoded image.
 pub const DECODED_IMAGE_CACHE_BUDGET: usize = 96 * 1024 * 1024;
 const DECODED_IMAGE_CACHE_MAX_ITEMS: usize = 1_024;
-// Large enough that a whole board of small far-zoom sprites stays resident;
-// a full zoom-out otherwise evicts and re-rasterizes hundreds of cards. The
-// smallest tier costs ~75 KB per 800 px card, so this holds roughly 600 of them.
+// Keep small sprites resident during zoom-out to avoid rerasterizing the board.
 pub const CARD_SPRITE_CACHE_BUDGET: usize = 48 * 1024 * 1024;
-// Two full 424-card tiers fit, including the previous tier used while a new
-// zoom level rasterizes.
 const CARD_SPRITE_CACHE_MAX_ITEMS: usize = 1_024;
 
-/// The largest decode any consumer asks for: the lightbox at its fitted size
-/// and the original a card image promotes to at the canvas's maximum zoom
-/// (2x), both on a retina display. Only a lightbox zoomed past this requests
-/// the native pixels.
+/// Long-edge limit in pixels for originals until the lightbox requests native resolution.
 pub const DECODED_LONG_EDGE_CAP: u32 = 2048;
-/// Thumbnail files are written at this size, so every thumbnail consumer
-/// decodes the file's own pixels and shares one tier. A full-width card image
-/// at zoom 1 on a retina display needs exactly this many pixels; the original
-/// takes over past that. Thumbnails from older versions are larger and are
-/// downscaled to it on their first decode.
+/// Use the stored thumbnail size for all views so they share a decode.
 pub const THUMBNAIL_DECODE_CAP: u32 = crate::storage::THUMBNAIL_MAX_DIMENSION;
 
-/// Each first paint copies a whole decoded buffer into the atlas on the main
-/// thread. A burst of landed decodes is spread over a few frames rather than
-/// stalling one; the rest paint on the frames right after. The limit is in
-/// bytes because the copy is: a frame takes dozens of sprite thumbnails but
-/// only one or two capped originals.
+/// Limit main-thread atlas uploads per frame when several decodes finish together.
 const FIRST_PAINT_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
-/// One cache entry per (file, resolution tier). Both tiers of the same file
-/// can coexist while a zoomed lightbox sharpens on top of the capped decode.
+/// Capped and native decodes can coexist during lightbox zoom.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DecodeKey {
     resource: Resource,
@@ -56,10 +32,6 @@ struct DecodeKey {
 
 type DecodeResult = Result<Arc<RenderImage>, ImageCacheError>;
 
-/// GPUI's stock loader decodes files at native size. This wrapper downscales
-/// oversized decodes so a huge attachment costs display-sized memory instead
-/// of native-sized memory. ImageIO avoids the native buffer for oversized
-/// static images on macOS; other formats only retain the capped copy.
 fn load_capped(
     source: DecodeKey,
     cx: &mut App,
@@ -67,18 +39,13 @@ fn load_capped(
     let load = ImgResourceLoader::load(source.resource.clone(), cx);
     let file_backed = matches!(&source.resource, Resource::Path(_));
     let decode = async move {
-        // Decoded pixels are cached on disk as LZ4-compressed BGRA, which
-        // reads back about five times faster than re-decoding the PNG.
         if let Resource::Path(path) = &source.resource
             && let Some(image) = crate::disk_cache::load(path, source.max_dimension)
         {
             return Ok(Arc::new(image));
         }
 
-        // ImageIO can create a capped thumbnail without materializing the
-        // native pixel buffer. Pure-Rust decode remains faster for images
-        // near the target size, but an 8K source otherwise peaks at its
-        // full hundreds-of-megabytes buffer plus the resized output.
+        // ImageIO can downsample without allocating the full source bitmap.
         #[cfg(target_os = "macos")]
         if let Resource::Path(path) = &source.resource
             && prefers_direct_imageio(path, source.max_dimension)
@@ -95,9 +62,7 @@ fn load_capped(
                 Some(max_dimension) => downscale_to_fit(image, max_dimension),
                 None => image,
             }),
-            // The pure-Rust decoders measure faster than ImageIO for every
-            // format they support, so ImageIO only rescues the ones they
-            // lack entirely (HEIC photo attachments, most notably).
+            // ImageIO also supports formats GPUI cannot decode.
             Err(error) => {
                 #[cfg(target_os = "macos")]
                 if let Resource::Path(path) = &source.resource
@@ -120,12 +85,9 @@ fn load_capped(
     };
     async move {
         if file_backed {
-            // The blocking pool grows to hundreds of threads, so a cold board
-            // would otherwise decode everything at once and starve the UI
-            // thread. A dropped load leaves the queue without ever decoding.
+            // Limit concurrent decodes before dispatching to the blocking pool.
             let _permit = decode_permits().acquire().await;
-            // GPUI's file loader also uses synchronous reads. Poll the
-            // entire file decode on the blocking pool, including cache I/O.
+            // Both GPUI and the disk cache perform synchronous file reads.
             smol::unblock(move || smol::block_on(decode)).await
         } else {
             decode.await
@@ -141,8 +103,7 @@ fn decode_permits() -> &'static smol::lock::Semaphore {
     })
 }
 
-/// The sidecar only speeds up the next load, so it must not delay this one:
-/// compressing and writing it moves to the blocking pool.
+/// Sidecar writes benefit future reads and can finish after the current paint.
 fn store_sidecar_in_background(
     path: Arc<std::path::Path>,
     max_dimension: Option<u32>,
@@ -161,16 +122,13 @@ fn prefers_direct_imageio(path: &std::path::Path, max_dimension: Option<u32>) ->
         .as_deref()
         .is_some_and(|extension| matches!(extension, "heic" | "heif" | "hif"))
     {
-        // GPUI has no decoder for these, so going straight to ImageIO avoids
-        // reading the entire file once just to discover that fact.
+        // Skip GPUI's unsupported-format read for HEIC files.
         return true;
     }
     let Some(max_dimension) = max_dimension else {
         return false;
     };
-    // Animated formats stay in GPUI's decoder so frame delays and all frames
-    // survive. SVG also stays in its renderer. These are the common static
-    // formats for which ImageIO's thumbnail path is behaviorally equivalent.
+    // Keep animated images and SVGs in GPUI's decoder.
     let supported_static = extension.as_deref().is_some_and(|extension| {
         matches!(extension, "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp")
     });
@@ -179,8 +137,7 @@ fn prefers_direct_imageio(path: &std::path::Path, max_dimension: Option<u32>) ->
             .is_ok_and(|(width, height)| width.max(height) > max_dimension.saturating_mul(2))
 }
 
-/// Returns the image unchanged when every frame already fits within `max`;
-/// otherwise resizes oversized frames and preserves their delays.
+/// Resize oversized frames while preserving animation timing.
 fn downscale_to_fit(image: Arc<RenderImage>, max: u32) -> Arc<RenderImage> {
     if image.frame_count() == 0
         || (0..image.frame_count()).all(|index| {
@@ -210,7 +167,7 @@ fn downscale_to_fit(image: Arc<RenderImage>, max: u32) -> Arc<RenderImage> {
             let scale = max as f32 / width.max(height) as f32;
             let scaled_width = ((width as f32 * scale).round() as u32).max(1);
             let scaled_height = ((height as f32 * scale).round() as u32).max(1);
-            // The BGRA channel order survives resizing: every filter works per channel.
+            // Per-channel filtering preserves BGRA order.
             image::imageops::resize(
                 &buffer,
                 scaled_width,
@@ -224,40 +181,47 @@ fn downscale_to_fit(image: Arc<RenderImage>, max: u32) -> Arc<RenderImage> {
 }
 
 struct CacheEntry {
-    /// `None` while the decode is still running.
     image: Option<DecodeResult>,
     decoded_bytes: usize,
-    last_used: u64,
+    last_used: Access,
     load_serial: u64,
     notify_targets: Vec<EntityId>,
-    /// Decoded but not yet handed to a paint, so its atlas upload is pending.
     unpainted: bool,
-    /// Dropping the task on eviction cancels a decode nobody needs anymore.
+    /// Eviction drops the task to cancel pending work.
     _load: Option<Task<()>>,
 }
 
-/// The accounting both caches keep: an LRU clock, a decoded-byte total against
-/// a budget, and the keys the current frame has touched.
-struct Budget<K> {
+/// Prefetches keep their LRU order but never protect an entry from eviction.
+#[derive(Clone, Copy)]
+enum Access {
+    Prefetch(u64),
+    Paint(u64),
+}
+
+struct Budget {
     decoded_bytes: usize,
     byte_budget: usize,
     max_items: usize,
     clock: u64,
-    used_this_frame: HashSet<K>,
+    frame_start: u64,
 }
 
-impl<K> Budget<K> {
+impl Budget {
     fn new(byte_budget: usize, max_items: usize) -> Self {
         Self {
             decoded_bytes: 0,
             byte_budget,
             max_items,
             clock: 0,
-            used_this_frame: HashSet::new(),
+            frame_start: 0,
         }
     }
 
-    /// The next LRU stamp.
+    // Use the LRU clock to identify paints in this frame without a second key set.
+    fn begin_frame(&mut self) {
+        self.frame_start = self.clock;
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
@@ -272,71 +236,49 @@ impl<K> Budget<K> {
     }
 }
 
-/// A cache that owns decoded images against a byte budget.
-///
-/// Eviction cannot just drop the least-recently-used entry, because GPUI can
-/// replay a retained scene without consulting the cache: a frame that reuses
-/// the app view's prepaint never calls `load`, so its usage would look empty.
-/// Every image load happens inside one render of the app view, so that view
-/// brackets each of its renders with [`Self::begin_frame`] and, once the draw
-/// is on screen, [`Self::finish_frame`]. The keys recorded in between are
-/// exactly what that draw painted; everything else is fair game, oldest
-/// first. No extra draws are forced: the caller only redraws when something
-/// was actually released, so a scene never replays a dropped atlas tile.
+/// GPUI can replay a retained scene without calling `load`. Track usage only
+/// across actual app renders so a replay cannot evict visible atlas tiles.
 trait Weighted: 'static + Sized {
-    type Key: Clone + Eq + Hash;
+    type Key: Clone + 'static;
 
-    fn budget(&mut self) -> &mut Budget<Self::Key>;
-    fn budget_ref(&self) -> &Budget<Self::Key>;
-    fn item_count(&self) -> usize;
-    /// Every unprotected key, ordered least-recently-used first.
-    fn eviction_candidates(&self, protected: &HashSet<Self::Key>) -> Vec<Self::Key>;
-    /// Returns whether the entry had been painted, so a scene may still hold
-    /// its atlas tile.
+    fn budget(&self) -> &Budget;
+    fn begin_frame(&mut self);
+    fn accesses(&self) -> impl ExactSizeIterator<Item = (&Self::Key, Access)>;
+
+    /// Returns whether the retained scene may reference the released tile.
     fn release(&mut self, key: &Self::Key, window: Option<&mut Window>, cx: &mut App) -> bool;
 
     fn over_limit(&self) -> bool {
-        let budget = self.budget_ref();
-        budget.decoded_bytes > budget.byte_budget || self.item_count() > budget.max_items
-    }
-
-    fn record_use(&mut self, key: Self::Key) -> u64 {
         let budget = self.budget();
-        budget.used_this_frame.insert(key);
-        budget.tick()
+        budget.decoded_bytes > budget.byte_budget || self.accesses().len() > budget.max_items
     }
 
-    /// Forgets the previous frame's usage. Call before the app view renders.
-    fn begin_frame(&mut self) {
-        self.budget().used_this_frame.clear();
-    }
-
-    /// Releases least-recently-used entries the frame did not touch until the
-    /// cache fits its limits again. Returns whether anything painted was
-    /// released, in which case the caller must redraw the view that painted it.
+    /// Evict offscreen entries in LRU order. A true result requires a redraw.
     fn finish_frame(&mut self, mut window: Option<&mut Window>, cx: &mut App) -> bool {
         if !self.over_limit() {
             return false;
         }
-        let protected = std::mem::take(&mut self.budget().used_this_frame);
+        let frame_start = self.budget().frame_start;
+        let mut candidates: Vec<_> = self
+            .accesses()
+            .filter_map(|(key, access)| match access {
+                Access::Paint(stamp) if stamp > frame_start => None,
+                Access::Paint(stamp) | Access::Prefetch(stamp) => Some((stamp, key.clone())),
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
         let mut evicted = false;
-        // Selecting the minimum from the whole map for every removal made a
-        // large trim quadratic. Sort candidates once, then release linearly.
-        for oldest in self.eviction_candidates(&protected) {
+        for (_, oldest) in candidates {
             if !self.over_limit() {
                 break;
             }
             evicted |= self.release(&oldest, window.as_deref_mut(), cx);
         }
-        self.budget().used_this_frame = protected;
         evicted
     }
 }
 
-/// Brackets one render of the view that paints every image and sprite. Call
-/// at the top of its render: both caches forget the previous frame's usage,
-/// and once this draw is on screen they trim whatever it did not paint. The
-/// view is redrawn only if something was released.
+/// Call at the start of the app render to trim both caches after paint.
 pub(super) fn bracket_frame(
     image_cache: &Entity<DecodedImageCache>,
     sprite_cache: &Entity<CardSpriteCache>,
@@ -344,22 +286,23 @@ pub(super) fn bracket_frame(
     window: &mut Window,
     cx: &mut App,
 ) {
-    image_cache.update(cx, |cache, _| cache.begin_frame());
-    sprite_cache.update(cx, |cache, _| cache.begin_frame());
+    image_cache.update_for_draw(cx, |cache, _| cache.begin_frame());
+    sprite_cache.update_for_draw(cx, |cache, _| cache.begin_frame());
     let image_cache = image_cache.clone();
     let sprite_cache = sprite_cache.clone();
     window.on_next_frame(move |window, cx| {
-        let images = image_cache.update(cx, |cache, cx| cache.finish_frame(Some(window), cx));
-        let sprites = sprite_cache.update(cx, |cache, cx| cache.finish_frame(Some(window), cx));
+        let images =
+            image_cache.update_for_draw(cx, |cache, cx| cache.finish_frame(Some(window), cx));
+        let sprites =
+            sprite_cache.update_for_draw(cx, |cache, cx| cache.finish_frame(Some(window), cx));
         if images || sprites {
             cx.notify(view);
         }
     });
 }
 
-/// A blurred stand-in, or the work that is producing one.
 enum Blurred {
-    /// Dropping the task cancels the blur, so an evicted entry stops paying.
+    /// Evicting the base image cancels the pending blur.
     Pending {
         _task: Task<()>,
     },
@@ -368,17 +311,13 @@ enum Blurred {
 
 pub(super) struct DecodedImageCache {
     entries: HashMap<DecodeKey, CacheEntry>,
-    /// Tiny pre-blurred copies of decoded images, shown for in-progress
-    /// generations. Each one lives and dies with its base entry.
+    /// Blurred previews share the lifetime of their base decode.
     blurred: HashMap<DecodeKey, Blurred>,
-    budget: Budget<DecodeKey>,
+    budget: Budget,
     next_load_serial: u64,
     first_paint_bytes_this_frame: usize,
-    /// The window just came back from hiding with these caches emptied. Nobody
-    /// is interacting yet, so landed decodes upload unthrottled: one long
-    /// frame reads better than the viewport popping in over several.
+    /// Temporarily lift the upload limit when restoring a hidden window.
     restoring: bool,
-    /// A paint this frame asked for an image that is still decoding.
     awaited_decode_this_frame: bool,
     weak_self: WeakEntity<Self>,
 }
@@ -386,35 +325,21 @@ pub(super) struct DecodedImageCache {
 impl Weighted for DecodedImageCache {
     type Key = DecodeKey;
 
-    fn budget(&mut self) -> &mut Budget<DecodeKey> {
-        &mut self.budget
+    fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     fn begin_frame(&mut self) {
-        self.budget.used_this_frame.clear();
+        self.budget.begin_frame();
         self.first_paint_bytes_this_frame = 0;
-        // The restore burst is over once a frame waited on no decode.
         self.restoring &= self.awaited_decode_this_frame;
         self.awaited_decode_this_frame = false;
     }
 
-    fn budget_ref(&self) -> &Budget<DecodeKey> {
-        &self.budget
-    }
-
-    fn item_count(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn eviction_candidates(&self, protected: &HashSet<DecodeKey>) -> Vec<DecodeKey> {
-        let mut candidates: Vec<_> = self
-            .entries
+    fn accesses(&self) -> impl ExactSizeIterator<Item = (&DecodeKey, Access)> {
+        self.entries
             .iter()
-            .filter(|(key, _)| !protected.contains(*key))
-            .map(|(key, entry)| (entry.last_used, key.clone()))
-            .collect();
-        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
-        candidates.into_iter().map(|(_, key)| key).collect()
+            .map(|(key, entry)| (key, entry.last_used))
     }
 
     fn release(&mut self, key: &DecodeKey, mut window: Option<&mut Window>, cx: &mut App) -> bool {
@@ -430,8 +355,7 @@ impl Weighted for DecodedImageCache {
             return false;
         };
         cx.drop_image(image, window);
-        // A prefetched neighbour that never reached a paint has no atlas tile,
-        // and redrawing for it would only prefetch and evict it again.
+        // Redrawing for an unpainted prefetch would start another prefetch cycle.
         !entry.unpainted
     }
 }
@@ -455,17 +379,13 @@ impl DecodedImageCache {
         }
     }
 
-    /// Call when the window becomes visible again. Lifts the first-paint
-    /// throttle until the viewport's decodes have all landed and painted.
+    /// Lift the upload limit until a frame no longer waits for decodes.
     pub fn begin_restore(&mut self) {
         self.restoring = true;
-        // Keeps the flag alive through the `begin_frame` of the first render.
+        // Preserve restore mode across the first `begin_frame`.
         self.awaited_decode_this_frame = true;
     }
 
-    /// Loads an image decoded to at most `max_dimension` on its long edge:
-    /// the largest size the caller will ever paint it at, so a source never
-    /// costs more memory than its on-screen size warrants.
     pub fn load(
         &mut self,
         resource: &Resource,
@@ -484,8 +404,7 @@ impl DecodedImageCache {
         )
     }
 
-    /// Whether `load` would return this image now. Empty paths count: there
-    /// is nothing to wait for.
+    /// Returns true for empty paths, failed decodes and images already handed to a paint.
     pub fn is_decoded(&self, resource: &Resource, max_dimension: u32) -> bool {
         if matches!(resource, Resource::Path(path) if path.as_os_str().is_empty()) {
             return true;
@@ -498,8 +417,6 @@ impl DecodedImageCache {
             .is_some_and(|entry| entry.image.is_some() && !entry.unpainted)
     }
 
-    /// Like [`Self::load`] for an image some earlier paint already asked for,
-    /// but never starts a decode for one nobody has.
     pub fn ready(
         &mut self,
         resource: &Resource,
@@ -518,8 +435,7 @@ impl DecodedImageCache {
         )
     }
 
-    /// Starts a capped neighbor decode without treating it as visible, keeping
-    /// it fresh on every render, or notifying the window when it completes.
+    /// Prefetch a lightbox neighbor without protecting it from eviction or requesting a redraw.
     pub fn prefetch(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) {
         let key = DecodeKey {
             resource: resource.clone(),
@@ -528,12 +444,9 @@ impl DecodedImageCache {
         if self.entries.contains_key(&key) {
             return;
         }
-        let last_used = self.budget.tick();
-        self.start_load(key, last_used, None, window, cx);
+        self.start_load(key, None, window, cx);
     }
 
-    /// Loads the native-resolution decode. Only the lightbox asks for this,
-    /// and only once its zoom outgrows the capped tier.
     pub fn load_full(
         &mut self,
         resource: &Resource,
@@ -561,15 +474,10 @@ impl DecodedImageCache {
         if matches!(&key.resource, Resource::Path(path) if path.as_os_str().is_empty()) {
             return None;
         }
-        if !start_missing && !self.entries.contains_key(&key) {
-            return None;
-        }
-        let last_used = self.record_use(key.clone());
-        let target = window.current_view();
-
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = last_used;
-            let Some(result) = entry.image.clone() else {
+            entry.last_used = Access::Paint(self.budget.tick());
+            let Some(result) = &entry.image else {
+                let target = window.current_view();
                 if !entry.notify_targets.contains(&target) {
                     entry.notify_targets.push(target);
                 }
@@ -577,7 +485,7 @@ impl DecodedImageCache {
                 return None;
             };
             if entry.unpainted {
-                // The first image of a frame always paints, however large.
+                // Always admit the first upload, even if it exceeds the budget.
                 if !self.restoring
                     && self.first_paint_bytes_this_frame > 0
                     && self.first_paint_bytes_this_frame + entry.decoded_bytes
@@ -589,24 +497,30 @@ impl DecodedImageCache {
                 self.first_paint_bytes_this_frame += entry.decoded_bytes;
                 entry.unpainted = false;
             }
-            return Some(result);
+            return Some(result.clone());
         }
 
-        self.awaited_decode_this_frame = true;
-        self.start_load(key, last_used, Some(target), window, cx);
+        if start_missing {
+            self.awaited_decode_this_frame = true;
+            self.start_load(key, Some(window.current_view()), window, cx);
+        }
         None
     }
 
     fn start_load(
         &mut self,
         key: DecodeKey,
-        last_used: u64,
         target: Option<EntityId>,
         window: &mut Window,
         cx: &mut App,
     ) {
         let load = load_capped(key.clone(), cx);
         let load = cx.background_executor().spawn(load);
+        let last_used = if target.is_some() {
+            Access::Paint(self.budget.tick())
+        } else {
+            Access::Prefetch(self.budget.tick())
+        };
         self.next_load_serial = self.next_load_serial.wrapping_add(1);
         let load_serial = self.next_load_serial;
         self.entries.insert(
@@ -632,8 +546,6 @@ impl DecodedImageCache {
                 }) else {
                     return;
                 };
-                // GPUI coalesces repeated notifies, so the views that asked
-                // for this image redraw on the very next frame.
                 for target in targets {
                     app.notify(target);
                 }
@@ -646,9 +558,7 @@ impl DecodedImageCache {
         }
     }
 
-    /// Accounts a result as soon as its background task completes. Without
-    /// this, a decode that became invisible before its next paint retained CPU
-    /// and GPU memory while reporting zero bytes to the eviction budget.
+    /// Account for decodes that finish after the image has scrolled out of view.
     fn complete_load(
         &mut self,
         key: &DecodeKey,
@@ -672,14 +582,6 @@ impl DecodedImageCache {
         Some(targets)
     }
 
-    /// Loads the heavily blurred stand-in for a thumbnail. The base decode is
-    /// started (and kept warm) through the normal `load` path; the blur is
-    /// computed once from the decoded thumbnail and cached beside it.
-    ///
-    /// The convolution costs about 8 ms per image — half a frame, and a branch
-    /// off four source images would blur all four in the same one — so it runs
-    /// on the background executor. Until it lands this returns `None` and the
-    /// caller simply skips that image.
     pub fn load_blurred(
         &mut self,
         resource: &Resource,
@@ -709,8 +611,7 @@ impl DecodedImageCache {
                 .await;
             let _ = cx.update(|_, app| {
                 let ready = cache.update(app, |cache, _| {
-                    // The base entry may have been evicted while this ran, in
-                    // which case the stand-in has nothing left to stand in for.
+                    // The base may have been evicted during the blur.
                     let Some(blurred) = blurred.filter(|_| cache.entries.contains_key(&pending))
                     else {
                         cache.blurred.remove(&pending);
@@ -730,10 +631,7 @@ impl DecodedImageCache {
         None
     }
 
-    /// Releases everything, returning whether anything was held. Freeing every
-    /// entry at once also lets the Metal atlas drop all of its image textures,
-    /// which individual LRU evictions cannot: a texture survives until its
-    /// last tile dies, so scattered survivors pin whole textures.
+    /// Atlas textures stay allocated until their last tile is released.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) -> bool {
         self.release_all(Some(window), cx)
     }
@@ -743,7 +641,6 @@ impl DecodedImageCache {
         let blurred = std::mem::take(&mut self.blurred);
         let released = !entries.is_empty() || !blurred.is_empty();
         self.budget.decoded_bytes = 0;
-        self.budget.used_this_frame.clear();
         for (_, blurred) in blurred {
             if let Blurred::Ready(image) = blurred {
                 cx.drop_image(image, window.as_deref_mut());
@@ -758,9 +655,7 @@ impl DecodedImageCache {
     }
 }
 
-/// Applies a true Gaussian convolution to a sprite-sized copy. Processing
-/// stays in premultiplied linear-light floats until the final BGRA8 conversion
-/// so translucent edges and dark gradients stay clean.
+/// Blur a sprite-sized copy in linear light with premultiplied alpha.
 fn blur_render_image(image: &RenderImage) -> Option<RenderImage> {
     const MAX_BLUR_DIMENSION: u32 = 320;
     const BLUR_SIGMA_AT_320_PX: f32 = 14.0;
@@ -778,9 +673,7 @@ fn blur_render_image(image: &RenderImage) -> Option<RenderImage> {
     {
         return None;
     }
-    // A missing sprite thumbnail can briefly send a 680 px thumbnail or a
-    // capped original here. Shrink before converting to four-float pixels and
-    // running the convolution, whose cost grows with pixel count and sigma.
+    // Cap fallback images before allocating four floats per pixel.
     let scaled = if width.max(height) > MAX_BLUR_DIMENSION {
         let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, pixels)?;
         let scale = MAX_BLUR_DIMENSION as f32 / width.max(height) as f32;
@@ -798,10 +691,7 @@ fn blur_render_image(image: &RenderImage) -> Option<RenderImage> {
     } else {
         (width, height, pixels)
     };
-    // RenderImage stores straight-alpha BGRA. The image operations are
-    // channel-agnostic, so BGR order is harmless, but interpolation and blur
-    // require premultiplied alpha to avoid colored transparent pixels bleeding
-    // into their neighbors.
+    // Premultiplication keeps hidden colors from bleeding into the blurred edge.
     let buffer = image::Rgba32FImage::from_fn(work_width, work_height, |x, y| {
         let index = (y as usize * work_width as usize + x as usize) * 4;
         let alpha = pixels[index + 3] as f32 / 255.0;
@@ -851,8 +741,7 @@ fn linear_to_srgb(channel: f32) -> u8 {
     (encoded * 255.0).round() as u8
 }
 
-/// The `img` elements of the gallery, board switcher, and lightbox placeholder
-/// all show thumbnails, so they share the thumbnail tier with the canvas.
+/// Gallery, board switcher and lightbox placeholders share the canvas thumbnail tier.
 impl ImageCache for DecodedImageCache {
     fn load(
         &mut self,
@@ -868,47 +757,30 @@ struct SpriteEntry {
     source: Arc<Image>,
     rendered: Option<Arc<RenderImage>>,
     decoded_bytes: usize,
-    last_used: u64,
+    last_used: Access,
 }
 
-/// A weighted cache for card sprites.
-///
-/// Sprite sources are in-memory SVG images, so they do not use `ImageCache`.
-/// This cache gives them the same bounded ownership rules as file-backed
-/// images. The key is GPUI's content-derived image ID, which also makes
-/// identical card sprites share one decoded result safely.
+/// In-memory SVG sprites share decoded images by GPUI's content-derived ID.
 pub(super) struct CardSpriteCache {
     entries: HashMap<u64, SpriteEntry>,
-    budget: Budget<u64>,
+    budget: Budget,
 }
 
 impl Weighted for CardSpriteCache {
     type Key = u64;
 
-    fn budget(&mut self) -> &mut Budget<u64> {
-        &mut self.budget
-    }
-
-    fn budget_ref(&self) -> &Budget<u64> {
+    fn budget(&self) -> &Budget {
         &self.budget
     }
 
-    fn item_count(&self) -> usize {
-        self.entries.len()
+    fn begin_frame(&mut self) {
+        self.budget.begin_frame();
     }
 
-    fn eviction_candidates(&self, protected: &HashSet<u64>) -> Vec<u64> {
-        let mut candidates: Vec<_> = self
-            .entries
+    fn accesses(&self) -> impl ExactSizeIterator<Item = (&u64, Access)> {
+        self.entries
             .iter()
-            .filter(|(image_id, _)| !protected.contains(*image_id))
-            .map(|(image_id, entry)| (entry.last_used, *image_id))
-            .collect();
-        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
-        candidates
-            .into_iter()
-            .map(|(_, image_id)| image_id)
-            .collect()
+            .map(|(key, entry)| (key, entry.last_used))
     }
 
     fn release(&mut self, image_id: &u64, window: Option<&mut Window>, cx: &mut App) -> bool {
@@ -944,44 +816,33 @@ impl CardSpriteCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
-        let image_id = source.id();
-        let last_used = self.record_use(image_id);
-
-        if let Some(entry) = self.entries.get_mut(&image_id) {
-            entry.last_used = last_used;
-            if let Some(rendered) = &entry.rendered {
-                return Some(rendered.clone());
-            }
-        } else {
-            self.entries.insert(
-                image_id,
-                SpriteEntry {
-                    source: source.clone(),
-                    rendered: None,
-                    decoded_bytes: 0,
-                    last_used,
-                },
-            );
+        let last_used = Access::Paint(self.budget.tick());
+        let entry = self
+            .entries
+            .entry(source.id())
+            .or_insert_with(|| SpriteEntry {
+                source: source.clone(),
+                rendered: None,
+                decoded_bytes: 0,
+                last_used,
+            });
+        entry.last_used = last_used;
+        if let Some(rendered) = &entry.rendered {
+            return Some(rendered.clone());
         }
 
         let rendered = source.use_render_image(window, cx)?;
-        let decoded_bytes = decoded_image_bytes(&rendered);
-        if let Some(entry) = self.entries.get_mut(&image_id) {
-            entry.rendered = Some(rendered.clone());
-            entry.decoded_bytes = decoded_bytes;
-            self.budget.add_bytes(decoded_bytes);
-        }
+        entry.decoded_bytes = decoded_image_bytes(&rendered);
+        entry.rendered = Some(rendered.clone());
+        self.budget.add_bytes(entry.decoded_bytes);
         Some(rendered)
     }
 
-    /// An already rasterized sprite, without starting any work for a missing one.
     pub fn ready(&mut self, source: &Image) -> Option<Arc<RenderImage>> {
         let image_id = source.id();
-        let last_used = self.record_use(image_id);
         let entry = self.entries.get_mut(&image_id)?;
-        let rendered = entry.rendered.clone()?;
-        entry.last_used = last_used;
-        Some(rendered)
+        entry.last_used = Access::Paint(self.budget.tick());
+        entry.rendered.clone()
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) -> bool {
@@ -992,7 +853,6 @@ impl CardSpriteCache {
         let entries = std::mem::take(&mut self.entries);
         let released = !entries.is_empty();
         self.budget.decoded_bytes = 0;
-        self.budget.used_this_frame.clear();
         for (_, entry) in entries {
             entry.source.remove_asset(cx);
             if let Some(rendered) = entry.rendered {
@@ -1015,11 +875,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::prefers_direct_imageio;
     use super::{
-        Budget, DecodeKey, Weighted, blur_render_image, decoded_image_bytes, downscale_to_fit,
-        load_capped,
+        Access, Budget, DecodeKey, Weighted, blur_render_image, decoded_image_bytes,
+        downscale_to_fit, load_capped,
     };
     use gpui::{App, RenderImage, Resource, TestAppContext, Window};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     #[gpui::test]
@@ -1060,16 +920,19 @@ mod tests {
         assert!(missing.is_err());
     }
 
-    /// The eviction protocol with the GPUI asset plumbing stubbed out.
     struct MockCache {
-        entries: HashMap<u32, (usize, u64)>,
-        budget: Budget<u32>,
+        entries: HashMap<u32, (usize, Access)>,
+        budget: Budget,
         released: Vec<u32>,
     }
 
     impl MockCache {
+        fn record_use(&mut self, key: u32) {
+            self.entries.get_mut(&key).unwrap().1 = Access::Paint(self.budget.tick());
+        }
+
         fn insert(&mut self, key: u32, bytes: usize) {
-            let last_used = self.budget.tick();
+            let last_used = Access::Prefetch(self.budget.tick());
             self.entries.insert(key, (bytes, last_used));
             self.budget.add_bytes(bytes);
         }
@@ -1078,27 +941,16 @@ mod tests {
     impl Weighted for MockCache {
         type Key = u32;
 
-        fn budget(&mut self) -> &mut Budget<u32> {
-            &mut self.budget
-        }
-
-        fn budget_ref(&self) -> &Budget<u32> {
+        fn budget(&self) -> &Budget {
             &self.budget
         }
 
-        fn item_count(&self) -> usize {
-            self.entries.len()
+        fn begin_frame(&mut self) {
+            self.budget.begin_frame();
         }
 
-        fn eviction_candidates(&self, protected: &HashSet<u32>) -> Vec<u32> {
-            let mut candidates: Vec<_> = self
-                .entries
-                .iter()
-                .filter(|(key, _)| !protected.contains(*key))
-                .map(|(key, (_, last_used))| (*last_used, *key))
-                .collect();
-            candidates.sort_unstable();
-            candidates.into_iter().map(|(_, key)| key).collect()
+        fn accesses(&self) -> impl ExactSizeIterator<Item = (&u32, Access)> {
+            self.entries.iter().map(|(key, entry)| (key, entry.1))
         }
 
         fn release(&mut self, key: &u32, _: Option<&mut Window>, _: &mut App) -> bool {
@@ -1127,13 +979,13 @@ mod tests {
         assert_eq!(cache.released, [1, 2]);
         assert_eq!(cache.budget.decoded_bytes, 80);
 
-        // Within budget: nothing is released even for keys the frame skipped.
+        // Entries below the budget survive even when skipped.
         cache.begin_frame();
         cache.record_use(3);
         assert!(!cx.update(|cx| cache.finish_frame(None, cx)));
         assert_eq!(cache.entries.len(), 2);
 
-        // Saturated: the frame painted everything, so nothing can go.
+        // Visible entries can exceed the budget.
         cache.insert(5, 40);
         cache.begin_frame();
         for key in [3, 4, 5] {
@@ -1141,6 +993,32 @@ mod tests {
         }
         assert!(!cx.update(|cx| cache.finish_frame(None, cx)));
         assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[gpui::test]
+    fn only_paint_protects_a_prefetch_and_only_for_one_frame(cx: &mut TestAppContext) {
+        let mut cache = MockCache {
+            entries: HashMap::new(),
+            budget: Budget::new(usize::MAX, 1),
+            released: Vec::new(),
+        };
+        cache.begin_frame();
+        cache.insert(1, 10);
+        cache.record_use(1);
+        cache.record_use(1);
+        cache.insert(2, 10);
+        assert!(cx.update(|cx| cache.finish_frame(None, cx)));
+        assert_eq!(cache.released, [2], "a newer prefetch is still evictable");
+
+        cache.begin_frame();
+        cache.insert(3, 10);
+        cache.record_use(3);
+        assert!(cx.update(|cx| cache.finish_frame(None, cx)));
+        assert_eq!(
+            cache.released,
+            [2, 1],
+            "the previous paint is no longer protected"
+        );
     }
 
     #[test]

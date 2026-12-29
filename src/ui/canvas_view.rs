@@ -1,5 +1,4 @@
-//! The canvas surface: camera control, hit testing, node dragging, and the
-//! elements layered over the painted board.
+//! Canvas navigation, hit testing, dragging, and overlays.
 
 use super::app::AppView;
 use super::app::Overlay;
@@ -8,11 +7,7 @@ use super::canvas::{
     VIEWPORT_CULL_MARGIN, ZoomPhase, paint_canvas_node, paint_connectors, paint_dot_grid,
     paint_node_toolbar, rect_is_visible,
 };
-use super::card::{
-    ATTACHMENT_ROW_HEIGHT, COLLAPSED_PROMPT_LINES, CanvasNode, CardRect, EXPANDED_PROMPT_LINES,
-    MEDIA_GAP, OutputLayout, PROMPT_LINE_HEIGHT, SHOW_MORE_HEIGHT, TILE_GAP, attached_text_height,
-    filmstrip_cell_x, status_area_height,
-};
+use super::card::{CanvasNode, CardRect, CardTarget};
 use super::icons::Icon;
 use super::keymap::{FitCanvas, ResetZoom, ZoomIn, ZoomOut, platform_shortcut};
 use super::theme;
@@ -31,8 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const NODE_TOOLBAR_HEIGHT: f32 = 36.;
-/// World-space toolbar metrics; everything scales with the canvas zoom so the
-/// toolbar keeps a fixed size relative to its card.
+/// Toolbar dimensions are in world units.
 const TOOLBAR_BUTTON_HEIGHT: f32 = 26.;
 const TOOLBAR_GAP: f32 = 2.;
 /// Entrance timing of the hovered card's action bar, in seconds.
@@ -45,8 +39,7 @@ const MIN_ZOOM: f32 = 0.08;
 const MAX_ZOOM: f32 = 2.;
 /// How long zoom must hold still before sprites re-render for the new tier.
 const ZOOM_SETTLE_DELAY: Duration = Duration::from_millis(150);
-/// Only the elapsed-time label needs a clock. Generation activity arrives
-/// through repository events; no decorative animation keeps the canvas busy.
+/// Only elapsed time needs polling. Repository events supply generation activity.
 const RUNNING_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const MINIMAP_WIDTH: f32 = 142.;
 const MINIMAP_HEIGHT: f32 = 96.;
@@ -56,7 +49,6 @@ const MINIMAP_BOTTOM: f32 = 24.;
 const HEADER_CLEARANCE: f32 = 60.;
 /// Vertical band the composer covers at the bottom of the canvas.
 const COMPOSER_CLEARANCE: f32 = 100.;
-/// Long enough to show where the camera went, short enough not to wait on.
 const CAMERA_GLIDE: Duration = Duration::from_millis(220);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,16 +58,14 @@ pub(in crate::ui) struct Camera {
     zoom: f32,
 }
 
-/// A finite move of the camera to a destination, for jumps the user did not
-/// steer by hand. Any direct pan or zoom cancels it.
+/// Direct pan or zoom cancels a camera glide.
 pub(in crate::ui) struct CameraGlide {
     from: Camera,
     to: Camera,
     started: Instant,
 }
 
-/// Board order is also paint order. Keep the geometry packed so panning and
-/// hit testing skip off-screen cards without chasing IDs or loading prompts.
+/// Packed geometry follows board paint order so culling and hit testing need no ID lookups.
 #[derive(Default)]
 pub(super) struct CanvasScene {
     pub(super) by_id: HashMap<String, usize>,
@@ -212,8 +202,7 @@ impl MinimapScene {
         })
     }
 
-    /// The markers change only with the board or the display scale. Paint the
-    /// moving viewport separately so camera motion costs one image and one quad.
+    /// Only board changes and display scale invalidate markers. Draw the viewport separately.
     fn markers(&mut self, scene: &CanvasScene, density: f32) -> Arc<gpui::RenderImage> {
         if let Some((scale, image)) = &self.markers
             && *scale == density
@@ -300,7 +289,6 @@ impl ToolbarAction {
         }
     }
 
-    /// The name shown in the hover label above the icon button.
     fn hint(self) -> &'static str {
         match self {
             Self::Stop => "Stop generating",
@@ -346,9 +334,7 @@ fn toolbar_button_width(_: ToolbarAction) -> f32 {
     TOOLBAR_BUTTON_HEIGHT + 4.
 }
 
-/// The card-local world-space rectangles of the hovered card's action buttons,
-/// right-aligned above the card (or below it near the viewport top). Yields
-/// rather than collects: hit testing walks this on every mouse move.
+/// Card-local button bounds. Avoid allocating on every pointer move.
 fn toolbar_layout(
     running: bool,
     below: bool,
@@ -427,7 +413,6 @@ impl AppView {
         else {
             return;
         };
-        // Fit into what the header and composer leave uncovered.
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width) - 100.;
         let height = f32::from(viewport.height) - HEADER_CLEARANCE - COMPOSER_CLEARANCE - 40.;
@@ -446,8 +431,7 @@ impl AppView {
         );
     }
 
-    /// Where the camera is, or where it is headed while a glide runs, so
-    /// repeated zoom steps compound instead of restarting from mid-flight.
+    /// Repeated zoom steps compound from the glide destination.
     fn camera_destination(&self) -> Camera {
         self.camera_glide.as_ref().map_or(
             Camera {
@@ -469,7 +453,6 @@ impl AppView {
             return;
         }
         if from.zoom != to.zoom {
-            // Sprites wait for the zoom to land, exactly as during a pinch.
             self.zoom_settled = false;
             self.zoom_settle_task.take();
         }
@@ -481,16 +464,13 @@ impl AppView {
         cx.notify();
     }
 
-    /// Hands the camera back to the user mid-glide.
     fn stop_camera_glide(&mut self, cx: &mut Context<Self>) {
         if self.camera_glide.take().is_some() && !self.zoom_settled {
             self.schedule_zoom_settle(cx);
         }
     }
 
-    /// Moves the camera one frame along its glide. The world point under the
-    /// viewport centre travels in a straight line while the zoom eases
-    /// geometrically, which keeps the motion from swinging sideways.
+    /// Interpolate the world-space centre linearly and zoom geometrically to prevent lateral drift.
     fn advance_camera_glide(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(glide) = &self.camera_glide else {
             return;
@@ -524,7 +504,6 @@ impl AppView {
         window.request_animation_frame();
     }
 
-    /// One zoom step about the viewport centre, for the buttons and shortcuts.
     fn zoom_step(&mut self, factor: f32, window: &Window, cx: &mut Context<Self>) {
         let camera = self.camera_destination();
         let zoom = (camera.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -671,7 +650,6 @@ impl AppView {
                 (node.node.id == node_id).then(|| self.toolbar_paint_buttons(node, frame, exit))
             })
         };
-        // A bar that is fading out paints first, under any bar fading in.
         let exiting_toolbar = self.toolbar_exit.as_ref().and_then(|(node_id, left_at)| {
             let elapsed = left_at.elapsed().as_secs_f32();
             (elapsed < TOOLBAR_EXIT).then(|| toolbar_for(node_id, Some(elapsed)))?
@@ -751,9 +729,7 @@ impl AppView {
             .on_scroll(
                 cx.listener(|this, event: &ScrollEvent, _, cx| this.scroll_canvas(event, cx)),
             )
-            // Capture phase: bubble-phase pinch only fires when the canvas itself
-            // is hovered, so any chrome on top would block zooming. `pinch_canvas`
-            // stays inert while an overlay owns the screen.
+            // Capture pinch events over canvas controls. Modal overlays suppress zoom in `pinch_canvas`.
             .capture_pinch(
                 cx.listener(|this, event: &PinchEvent, _, cx| this.pinch_canvas(event, cx)),
             )
@@ -806,8 +782,6 @@ impl AppView {
         .into()
     }
 
-    /// The zoom readout doubles as a reset button. The cluster lives in the
-    /// bottom-left corner, the only edge the composer and minimap leave free.
     fn render_zoom_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let button = |id: &'static str, label: &'static str| {
             div()
@@ -890,15 +864,12 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Cards near the top of the viewport carry their toolbar underneath, so it
-    /// is never clipped off screen or buried under the board switcher.
+    /// Place the toolbar below the card when the board switcher would cover it.
     pub(super) fn node_toolbar_is_below(&self, screen_y: f32) -> bool {
         screen_y - NODE_TOOLBAR_HEIGHT * self.zoom < HEADER_CLEARANCE
     }
 
-    /// Screen-space paint data for the hovered card's toolbar.
-    /// The hovered card's bar, or with `exit` (seconds since the pointer
-    /// left) the same bar fading out without hover highlights.
+    /// `exit` is the time in seconds since the pointer left the toolbar.
     fn toolbar_paint_buttons(
         &self,
         canvas_node: &CanvasNode,
@@ -914,7 +885,6 @@ impl AppView {
         toolbar_layout(running, below, card_height)
             .enumerate()
             .map(|(index, (action, rect))| ToolbarButtonPaint {
-                // Buttons pop in one after another.
                 appear: match exit {
                     Some(exit) => 1. - (exit / TOOLBAR_EXIT).clamp(0., 1.),
                     None => ((elapsed - index as f32 * TOOLBAR_STAGGER) / TOOLBAR_BUTTON_APPEAR)
@@ -939,7 +909,6 @@ impl AppView {
             .collect()
     }
 
-    /// Which toolbar button, if any, sits under `position` on this card.
     fn toolbar_action_at(
         &self,
         canvas_node: &CanvasNode,
@@ -1060,8 +1029,6 @@ impl AppView {
             }
             let screen_y = self.camera_y + world_position.y * self.zoom;
             let height = height * self.zoom;
-            // The toolbar scales with the card, so its strip matches the
-            // card's width on whichever side of the card it is drawn.
             let toolbar_height = NODE_TOOLBAR_HEIGHT * self.zoom;
             let (top, bottom) = if self.node_toolbar_is_below(screen_y) {
                 (screen_y, screen_y + height + toolbar_height)
@@ -1086,120 +1053,21 @@ impl AppView {
         }
         let local_x = (f32::from(position.x) - self.camera_x) / self.zoom - world_position.x;
         let local_y = (f32::from(position.y) - self.camera_y) / self.zoom - world_position.y;
-        let expanded = self.expanded_prompts.contains(&canvas_node.node.id);
-        let prompt_clamped = canvas_node.prompt_lines.len() > COLLAPSED_PROMPT_LINES;
-        let visible_lines = if expanded {
-            canvas_node.prompt_lines.len().min(EXPANDED_PROMPT_LINES)
-        } else {
-            canvas_node
-                .collapsed_prompt_lines
-                .len()
-                .min(COLLAPSED_PROMPT_LINES)
-        }
-        .max(1);
-        let prompt_height = 24.
-            + visible_lines as f32 * PROMPT_LINE_HEIGHT
-            + if prompt_clamped { SHOW_MORE_HEIGHT } else { 0. };
-        if prompt_clamped
-            && local_y >= 13. + visible_lines as f32 * PROMPT_LINE_HEIGHT
-            && local_y <= prompt_height
-        {
-            return Some(CanvasClickTarget::TogglePrompt(canvas_node.node.id.clone()));
-        }
-
-        let attachment_height = if canvas_node.attachment_images.is_empty() {
-            0.
-        } else {
-            ATTACHMENT_ROW_HEIGHT
-        };
-        // Mirrors the 36px thumbnails `card_scene` paints every 42px.
-        let thumb_x = local_x - 14.;
-        if (prompt_height + 8. ..=prompt_height + 44.).contains(&local_y)
-            && thumb_x >= 0.
-            && thumb_x % 42. <= 36.
-            && let Some(url) = canvas_node.node.attachments.get((thumb_x / 42.) as usize)
-        {
-            return Some(CanvasClickTarget::Image {
-                node_id: canvas_node.node.id.clone(),
-                url: url.clone(),
-            });
-        }
-        let media_top = prompt_height + attachment_height + 26. + MEDIA_GAP;
-        let media_y = local_y - media_top;
-        if media_y >= 0. && media_y <= canvas_node.output_layout.height() {
-            let image_index = match &canvas_node.output_layout {
-                OutputLayout::None => None,
-                OutputLayout::Tiles { cells, .. } => cells.iter().find_map(|cell| {
-                    (local_x >= cell.x
-                        && local_x <= cell.x + cell.width
-                        && media_y >= cell.y
-                        && media_y <= cell.y + cell.height)
-                        .then_some(cell.index)
-                }),
-                OutputLayout::Filmstrip {
-                    hero_height,
-                    compact_count,
-                    strip_cell_width,
-                    ..
-                } => {
-                    if media_y <= *hero_height {
-                        Some(0)
-                    } else {
-                        let strip_y = media_y - *hero_height - TILE_GAP;
-                        if strip_y < 0. || strip_y > *strip_cell_width {
-                            None
-                        } else {
-                            (0..*compact_count).find_map(|compact_index| {
-                                let x = filmstrip_cell_x(compact_index, *strip_cell_width);
-                                (local_x >= x && local_x <= x + *strip_cell_width)
-                                    .then_some(compact_index + 1)
-                            })
-                        }
-                    }
-                }
-            };
-            if let Some(image) =
-                image_index.and_then(|index| canvas_node.displayed_images.get(index))
-            {
-                return Some(CanvasClickTarget::Image {
-                    node_id: canvas_node.node.id.clone(),
-                    url: image.url.clone(),
-                });
-            }
-        }
-
-        let status_y = media_top + canvas_node.output_layout.height();
-        let in_retry = match canvas_node.node.status {
-            NodeStatus::Error if canvas_node.displayed_images.is_empty() => {
-                let retry_top = status_y + 88. + attached_text_height(&canvas_node.node);
-                (CARD_WIDTH / 2. - 29. ..=CARD_WIDTH / 2. + 29.).contains(&local_x)
-                    && (retry_top..=retry_top + 26.).contains(&local_y)
-            }
-            NodeStatus::Error | NodeStatus::Stopped => {
-                (CARD_WIDTH - 68. ..=CARD_WIDTH - 14.).contains(&local_x)
-                    && (status_y..=status_y + status_area_height(&canvas_node.node))
-                        .contains(&local_y)
-            }
-            NodeStatus::Running | NodeStatus::Done => false,
-        };
-        if in_retry {
-            return Some(CanvasClickTarget::Retry(canvas_node.node.id.clone()));
-        }
-        // The status area shows only a truncated line; clicking it opens the
-        // full text and error message in a popup.
-        let has_message = !canvas_node.node.text.is_empty()
-            || canvas_node
-                .node
-                .error
-                .as_ref()
-                .is_some_and(|e| !e.is_empty());
-        if has_message
-            && canvas_node.node.status != NodeStatus::Running
-            && (status_y..=status_y + status_area_height(&canvas_node.node)).contains(&local_y)
-        {
-            return Some(CanvasClickTarget::NodeText(canvas_node.node.id.clone()));
-        }
-        None
+        let target = canvas_node.scene.target_at(local_x, local_y)?;
+        let node_id = canvas_node.node.id.clone();
+        Some(match target {
+            CardTarget::TogglePrompt => CanvasClickTarget::TogglePrompt(node_id),
+            CardTarget::Attachment(index) => CanvasClickTarget::Image {
+                node_id,
+                url: canvas_node.node.attachments.get(index)?.clone(),
+            },
+            CardTarget::Output(index) => CanvasClickTarget::Image {
+                node_id,
+                url: canvas_node.displayed_images.get(index)?.url.clone(),
+            },
+            CardTarget::Retry => CanvasClickTarget::Retry(node_id),
+            CardTarget::NodeText => CanvasClickTarget::NodeText(node_id),
+        })
     }
 
     fn canvas_mouse_down(
@@ -1305,8 +1173,6 @@ impl AppView {
                     if hovered != self.hovered_node {
                         let now = std::time::Instant::now();
                         self.toolbar_appeared_at = hovered.is_some().then_some(now);
-                        // The bar being left fades out; returning to a card
-                        // that is still fading out simply re-enters it.
                         self.toolbar_exit = self
                             .hovered_node
                             .take()
@@ -1340,10 +1206,7 @@ impl AppView {
         }) = drag
         {
             self.on_board(cx, |this, board_id, cx| {
-                // Pin every still-automatic card where it stands, not just
-                // the dragged one. Otherwise the tree layout re-centres the
-                // remaining cards and they flow into the space the user
-                // just cleared.
+                // Pin all automatic positions so tree layout leaves the cleared space open.
                 let mut positions: Vec<(String, f32, f32)> = this
                     .board
                     .iter()
@@ -1356,16 +1219,13 @@ impl AppView {
                     .collect();
                 positions.push((id.clone(), position.x, position.y));
                 this.engine.repository().move_nodes(board_id, &positions)?;
-                // Refresh the cheap immutable snapshot immediately so no
-                // card falls back to its pre-drag slot while the async
-                // repository event is still queued.
+                // Apply the move locally until the repository event arrives.
                 this.board = this.engine.repository().board_snapshot(board_id);
                 this.refresh_layout(cx);
                 Ok(())
             });
         } else if let Some(DragState::NodeClick { target, start }) = drag {
-            // A click commits only on the original target. Dragging away must
-            // not open an image, retry a generation, or delete a node.
+            // Commit only on the original target to prevent accidental actions after a drag.
             let released_target =
                 self.canvas_node_at(event.position)
                     .and_then(|(index, origin)| {
@@ -1412,10 +1272,9 @@ impl AppView {
             ToolbarAction::Edit => self.edit_node(node_id, window, cx),
             ToolbarAction::Retry => self.regenerate_node(node_id, window, cx),
             ToolbarAction::Copy => {
-                // A finished card copies its first image; otherwise the prompt.
                 let image_path = self.node(node_id).and_then(|node| {
                     let url = node.images.first()?;
-                    let board_id = self.board_id.as_deref()?;
+                    let board_id = self.board_id().ok()?;
                     self.engine.repository().image_path(board_id, url)
                 });
                 if let Some(path) = image_path {
@@ -1431,7 +1290,6 @@ impl AppView {
     }
 }
 
-/// "45s", "1m 52s", "1h 03m".
 fn format_elapsed(seconds: i64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
@@ -1440,8 +1298,7 @@ fn format_elapsed(seconds: i64) -> String {
     }
 }
 
-/// Turns Codex's raw activity (a reasoning headline or a shell command) into a
-/// short phrase that fits the card footer.
+/// Summarize Codex activity for the card footer.
 fn friendly_activity(activity: &str) -> String {
     const MAX_CHARS: usize = 34;
     let phrase = if let Some(command) = activity.strip_prefix("Running: ") {
@@ -1473,10 +1330,8 @@ mod bench;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        generation::GenerationEngine,
-        storage::{DataPaths, Repository},
-    };
+    use crate::ui::test_support::test_window;
+    use gpui::TestAppContext;
 
     #[test]
     fn footer_activity_is_short_and_readable() {
@@ -1497,34 +1352,34 @@ mod tests {
         assert_eq!(format_elapsed(112), "1m 52s");
         assert_eq!(format_elapsed(3725), "1h 02m");
     }
-    use gpui::TestAppContext;
 
-    pub(super) fn test_engine() -> (
-        tempfile::TempDir,
-        GenerationEngine,
-        async_channel::Receiver<crate::storage::RepositoryEvent>,
-    ) {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = DataPaths::at(
-            directory.path().to_owned(),
-            directory.path().join("generated"),
-        );
-        std::fs::write(&paths.boards_file, serde_json::to_vec(&serde_json::json!([{
-            "id": "board", "title": "Test board", "createdAt": 0,
-            "nodes": [{"id": "node", "prompt": "A long prompt ".repeat(60), "createdAt": 0, "status": "done"}]
-        }])).unwrap()).unwrap();
-        let (sender, _repository_events) = async_channel::unbounded();
-        let engine = GenerationEngine::new(Repository::open_at(paths, sender).unwrap());
-        // These tests drive the view directly. Keep the real writer thread
-        // from waking GPUI's deterministic foreground executor.
-        let (_sender, receiver) = async_channel::unbounded();
-        (directory, engine, receiver)
+    #[gpui::test]
+    fn unchanged_cards_reuse_geometry_until_the_prompt_expands(cx: &mut TestAppContext) {
+        let (_directory, handle) = test_window(cx);
+        handle
+            .update(cx, |view, _, cx| {
+                let scene = view.canvas_scene.clone();
+                let card = view.canvas_nodes[0].clone();
+                Arc::make_mut(view.board.as_mut().unwrap()).title = "Renamed".into();
+                view.refresh_layout(cx);
+                assert!(Arc::ptr_eq(&scene, &view.canvas_scene));
+                assert!(Arc::ptr_eq(&card, &view.canvas_nodes[0]));
+
+                view.expanded_prompts.insert("node".into());
+                view.refresh_layout(cx);
+                assert!(!Arc::ptr_eq(&scene, &view.canvas_scene));
+                assert!(view.canvas_nodes[0].scene.height > card.scene.height);
+                assert!(Arc::ptr_eq(
+                    &card.prompt_lines,
+                    &view.canvas_nodes[0].prompt_lines
+                ));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
     fn a_drag_follows_the_card_across_a_board_reorder(cx: &mut TestAppContext) {
-        let (_directory, engine, receiver) = test_engine();
-        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
+        let (_directory, handle) = test_window(cx);
         handle
             .update(cx, |view, window, cx| {
                 let start = point(px(view.camera_x + 20.), px(view.camera_y + 20.));
@@ -1600,8 +1455,7 @@ mod tests {
 
     #[gpui::test]
     fn zoom_preserves_pointer_anchor_and_waits_for_the_last_input(cx: &mut TestAppContext) {
-        let (_directory, engine, receiver) = test_engine();
-        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
+        let (_directory, handle) = test_window(cx);
         let anchor = point(px(320.), px(240.));
         handle
             .update(cx, |view, _, cx| {
@@ -1609,8 +1463,7 @@ mod tests {
                     (320. - view.camera_x) / view.zoom,
                     (240. - view.camera_y) / view.zoom,
                 );
-                // Resting at zoom 1 prepares the finest tier for the next
-                // gesture to scale; the coarser tiers wait for a settle.
+                // At zoom 1, only the finest tier is prepared for the next gesture.
                 assert!(view.canvas_nodes[0].sprite_image_is_initialized(2));
                 view.zoom_at(anchor, 0.25, cx);
                 assert_eq!((320. - view.camera_x) / view.zoom, world.0);
@@ -1652,8 +1505,7 @@ mod tests {
 
     #[gpui::test]
     fn dragging_away_cancels_a_card_click_even_if_the_pointer_returns(cx: &mut TestAppContext) {
-        let (_directory, engine, receiver) = test_engine();
-        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
+        let (_directory, handle) = test_window(cx);
         handle
             .update(cx, |view, window, cx| {
                 let origin = view.current_position("node").unwrap();
@@ -1684,7 +1536,6 @@ mod tests {
                 );
                 view.mouse_up(&up, window, cx);
                 assert!(!view.expanded_prompts.contains("node"));
-                // A stationary click still opens the same disclosure.
                 view.canvas_mouse_down(&down, window, cx);
                 view.mouse_up(&up, window, cx);
                 assert!(view.expanded_prompts.contains("node"));
@@ -1695,16 +1546,14 @@ mod tests {
     #[gpui::test]
     async fn attachment_checks_reserve_slots_and_reject_invalid_paths(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let (directory, engine, receiver) = test_engine();
+        let (directory, handle) = test_window(cx);
         let valid = directory.path().join("valid.png");
         std::fs::write(&valid, b"checked at import").unwrap();
         let folder = directory.path().join("folder.png");
         std::fs::create_dir(&folder).unwrap();
-        let handle = cx.add_window(move |window, cx| AppView::new(engine, receiver, window, cx));
         handle
             .update(cx, |view, _, cx| {
-                // Leave two slots, then submit overlapping batches before either
-                // completion can update the composer.
+                // Submit both batches before either finishes, with only two slots left.
                 view.attachments = (0..crate::model::MAX_ATTACHMENTS - 2)
                     .map(|index| directory.path().join(format!("existing-{index}.png")))
                     .collect();

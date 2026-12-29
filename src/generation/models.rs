@@ -1,5 +1,4 @@
-//! Asks the installed Codex CLI which models the signed-in account can use,
-//! through the `model/list` request of `codex app-server`.
+//! Query account models with the Codex app server's `model/list` request.
 
 use super::codex::{CodexInvocation, configure_process_group};
 use anyhow::{Context as _, Result, bail};
@@ -65,7 +64,7 @@ struct ModelPage {
     next_cursor: Option<String>,
 }
 
-/// Blocks for up to [`LIST_TIMEOUT`]; call from a background thread.
+/// Blocks for up to [`LIST_TIMEOUT`]. Call on a background thread.
 pub(super) fn list_models(invocation: &CodexInvocation) -> Result<Vec<CodexModel>> {
     let mut command = invocation.command();
     command
@@ -144,8 +143,7 @@ impl Session {
             .context("writing to codex app-server")
     }
 
-    /// Sends one request and returns its result, skipping notifications and
-    /// anything else the server streams in between.
+    /// Wait for the matching response, skipping interleaved notifications.
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;

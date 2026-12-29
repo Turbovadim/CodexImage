@@ -1,5 +1,4 @@
-//! User-initiated cleanup. Only consider files named by our importers inside
-//! known boards. Keep one reviewable folder in the system Trash per cleanup.
+//! Move unused imports from known boards to a single recoverable Trash folder.
 
 use super::{Repository, TRASH_TTL, is_svg_embeddable_raster, now_ms};
 use crate::model::{Board, BoardNode};
@@ -19,8 +18,7 @@ pub(crate) struct UnusedImages {
 
 impl Repository {
     pub(crate) fn unused_images(&self, draft_urls: &[String]) -> Result<UnusedImages> {
-        // A pending or failed save can leave the on-disk boards different from
-        // the open ones. Both must agree that a file is unused.
+        // Require both the live and saved boards to agree a file is unused.
         let mut unused = UnusedImages::default();
         if !self.paths.boards_file.try_exists()? || !real_directory(&self.paths.images)? {
             return Ok(unused);
@@ -51,8 +49,7 @@ impl Repository {
             keep_nodes(&mut keep, &board.nodes);
         }
 
-        // Imports write files before attaching their URLs to a node. Their
-        // names carry the import time even when a copy preserves an old mtime.
+        // An in-progress import may have an old mtime and no node reference yet.
         let cutoff = now_ms() - TRASH_TTL.as_millis() as i64;
         for board in &boards {
             let id = &board.id;
@@ -74,8 +71,7 @@ impl Repository {
                 if keep.contains(&format!("/images/{id}/{original}").to_ascii_lowercase()) {
                     continue;
                 }
-                // A base-36 stamp can also be a word (e.g. mountain-trip.png).
-                // Only trust legacy names with a matching app thumbnail.
+                // A word can look like a base-36 timestamp. Require a matching thumbnail.
                 if original.starts_with('m')
                     && !(directory.join(original).is_file()
                         && directory.join(format!("t_{original}")).is_file())
@@ -109,8 +105,7 @@ impl Repository {
             "CodexImage unused images {}",
             chrono::Local::now().format("%Y-%m-%d %H%M%S%.3f")
         ));
-        // Never use an auto-deleting tempdir here. Even after an interruption
-        // or a full Trash, every moved file must remain recoverable.
+        // Staging must survive an interrupted move or a full Trash.
         fs::create_dir(&folder)?;
         let mut moved = 0;
         for (relative, (size, _)) in files {
@@ -188,8 +183,7 @@ fn keep_legacy_images(keep: &mut HashSet<String>, value: &serde_json::Value) {
 fn imported_name(name: &str, cutoff: i64) -> Option<&str> {
     let thumb = name.strip_prefix("t_").or_else(|| name.strip_prefix("s_"));
     let mut original = thumb.unwrap_or(name);
-    // Apply the same grouping to a real file named *.bmp.png as to the
-    // PNG thumbnails of a BMP. Either reference protects both.
+    // Protect both the BMP thumbnail and any original with the same `.bmp.png` name.
     if let Some(base) = original.strip_suffix(".png")
         && !is_svg_embeddable_raster(Path::new(base))
         && image::ImageFormat::from_path(base).is_ok()

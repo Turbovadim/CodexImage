@@ -1,5 +1,3 @@
-//! The custom element that shapes, scrolls, and paints the editor's text.
-
 use super::input::{LINE_HEIGHT, RevealKey, SINGLE_LINE_HEIGHT, TextInput, TextInputMode};
 use super::input_layout::{TextLayout, selection_quads};
 use super::theme;
@@ -12,7 +10,6 @@ use gpui::{
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Trims the caret to roughly the height of the glyphs within the line.
 const CARET_INSET: f32 = 2.;
 
 pub(super) struct TextElement {
@@ -74,9 +71,7 @@ impl Element for TextElement {
             style.size.height = relative(1.).into();
             return (window.request_layout(style, [], cx), ());
         };
-        // Measured during layout so a new line grows the editor in the same
-        // frame it appears. The text style is captured now because the style
-        // stack is gone by the time layout runs.
+        // Capture the text style now. The style stack is gone when layout runs.
         let text_style = window.text_style();
         let input = self.input.clone();
         let layout_id =
@@ -142,8 +137,7 @@ impl Element for TextElement {
         } else {
             0.
         };
-        // Follow the caret only after it, the text or the viewport changed;
-        // otherwise keep the user's own scroll position.
+        // Preserve manual scrolling until the caret, text or viewport changes.
         let reveal_key = focused.then(|| (cursor, content.len(), viewport_height.to_bits()));
         let moved = reveal_key.is_some() && reveal_key != previously_revealed;
         if moved {
@@ -186,7 +180,6 @@ impl Element for TextElement {
                 theme::faint().opacity(0.28)
             },
         );
-        // A caret that just moved shows at once and blinks from there.
         let restart_blink = draws_caret && (moved || !blinking);
         let cursor = (draws_caret && (caret_visible || restart_blink)).then(|| {
             fill(
@@ -228,8 +221,7 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        // Window-wide, because a div's own mouse-move listener stops firing
-        // once a drag leaves it.
+        // Keep selecting when the pointer leaves the editor.
         let input = self.input.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && input.read(cx).drag.is_some() {
@@ -259,7 +251,7 @@ impl Element for TextElement {
             }
             paint_scrollbar(bounds, prepaint, window);
         });
-        self.input.update(cx, |input, cx| {
+        self.input.update_for_draw(cx, |input, cx| {
             if prepaint.restart_blink {
                 input.restart_caret_blink(window, cx);
             }
@@ -283,9 +275,6 @@ impl Element for TextElement {
     }
 }
 
-/// Shapes what the editor shows, the content or its placeholder, wrapped to
-/// `wrap_width`. Reuses the last painted layout when nothing it depends on
-/// changed.
 fn shape(
     input: &TextInput,
     style: &TextStyle,
@@ -357,8 +346,6 @@ fn shape(
     (key, layout)
 }
 
-/// A slim thumb on the right edge that shows where the viewport sits in a
-/// prompt taller than the editor.
 fn paint_scrollbar(bounds: Bounds<Pixels>, prepaint: &Prepaint, window: &mut Window) {
     let viewport = f32::from(bounds.size.height);
     let total = f32::from(prepaint.layout.total_height);

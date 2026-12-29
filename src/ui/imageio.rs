@@ -1,12 +1,4 @@
-//! Image decoding through macOS ImageIO (`CGImageSource`).
-//!
-//! This decodes the formats the pure-Rust codecs cannot read, HEIC photo
-//! attachments above all, and oversized static images, which it can downsample
-//! without materializing the full pixel buffer. It is not the general path:
-//! measured on Apple Silicon, `fdeflate` (PNG) and `zune-jpeg` beat ImageIO
-//! once the mandatory CGBitmapContext conversion is included. Multi-frame
-//! images (animated GIF/WebP) are declined to keep animation handling in one
-//! place.
+//! macOS ImageIO decoding for HEIC and downsampling oversized static images.
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -47,19 +39,13 @@ unsafe extern "C" {
     ) -> core_graphics::sys::CGImageRef;
 }
 
-// CGBitmapInfo for a memory layout of B, G, R, A: little-endian 32-bit pixels
-// with alpha first. Core Graphics only renders premultiplied 8-bit alpha, so
-// the buffer is un-premultiplied afterwards to match GPUI's blend mode.
+// Little-endian 32-bit pixels with premultiplied alpha first give BGRA bytes.
 const BITMAP_INFO_BGRA_PREMULTIPLIED: u32 = (2 << 12) | 2;
 
-/// Decodes `bytes` into the straight-alpha BGRA `RenderImage` GPUI paints
-/// with. When `max_dimension` is given, ImageIO downscales during the decode
-/// so the long edge fits it (it never upscales). Returns `None` whenever this
-/// decoder cannot reproduce what GPUI's own loader would (animations, SVG,
-/// unknown formats), signalling the caller to fall back.
+/// Decode one frame to straight-alpha BGRA, optionally capping the long edge in pixels.
+/// Returns `None` for multi-frame images and unsupported data.
 pub fn decode_render_image(bytes: Vec<u8>, max_dimension: Option<u32>) -> Option<RenderImage> {
-    // `from_arc` lets ImageIO retain the file bytes without copying the whole
-    // encoded image into a second CFData allocation.
+    // Let CFData retain the encoded bytes without copying them.
     let data = CFData::from_arc(Arc::new(bytes));
     let source = unsafe {
         let source = CGImageSourceCreateWithData(data.as_concrete_TypeRef(), std::ptr::null());
@@ -120,8 +106,7 @@ pub fn decode_render_image(bytes: Vec<u8>, max_dimension: Option<u32>) -> Option
     let bytes_per_row = width.checked_mul(4)?;
     let mut pixels = vec![0; bytes_per_row.checked_mul(height)?];
     {
-        // Give Core Graphics the final Vec directly. Asking it to allocate the
-        // bitmap and then calling `data().to_vec()` doubled decoded peak memory.
+        // The context borrows the pixel buffer and must drop before it is reused.
         let context = CGContext::create_bitmap_context(
             Some(pixels.as_mut_ptr().cast()),
             width,
@@ -144,9 +129,7 @@ pub fn decode_render_image(bytes: Vec<u8>, max_dimension: Option<u32>) -> Option
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
-/// GPUI's sprite pipeline blends with straight alpha, so the premultiplied
-/// output of Core Graphics has to be divided back out. Opaque images (the
-/// common case here) skip the division entirely.
+/// Convert Core Graphics premultiplied alpha to GPUI's straight alpha.
 fn unpremultiply(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
@@ -185,7 +168,6 @@ mod tests {
 
         let capped = decode_render_image(bytes, Some(32)).expect("capped decode");
         assert_eq!((capped.size(0).width.0, capped.size(0).height.0), (32, 16));
-        // Red in BGRA order: blue channel low, red channel high.
         let pixel = &capped.as_bytes(0).expect("frame bytes")[..4];
         assert!(pixel[0] < 8 && pixel[2] > 247 && pixel[3] == 255);
     }
@@ -200,7 +182,6 @@ mod tests {
 
         let decoded = decode_render_image(bytes, None).expect("decode");
         let pixel = &decoded.as_bytes(0).expect("frame bytes")[..4];
-        // BGRA order, straight alpha: each channel within rounding distance.
         assert!((pixel[0] as i32 - 40).abs() <= 3, "blue was {}", pixel[0]);
         assert!((pixel[1] as i32 - 80).abs() <= 3, "green was {}", pixel[1]);
         assert!((pixel[2] as i32 - 200).abs() <= 3, "red was {}", pixel[2]);

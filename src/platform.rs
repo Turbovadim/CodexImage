@@ -1,10 +1,7 @@
-//! Small operating-system adapters used by storage and the desktop UI.
-
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Chooses the native data directory while preserving data created by the
-/// legacy Electron application when it is the only existing installation.
+/// Prefer legacy Electron boards only if the native boards file is missing.
 pub(crate) fn data_root() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -37,7 +34,6 @@ fn prefer_existing_legacy(native: PathBuf, legacy: PathBuf) -> PathBuf {
     }
 }
 
-/// What the "show this file in its folder" action is called on this desktop.
 pub(crate) const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in Finder"
 } else if cfg!(target_os = "windows") {
@@ -46,13 +42,7 @@ pub(crate) const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in folder"
 };
 
-/// Opens a file in the desktop's default application.
-///
-/// On Linux and the BSDs this goes through GPUI, which tries each desktop's
-/// opener (`xdg-open`, `gio open`, `kde-open`, `gnome-open`, …) and falls back
-/// to the XDG desktop portal over D-Bus, so it also works on minimal desktops
-/// and inside Flatpak, and passes the Wayland activation token so the opened
-/// application is raised.
+/// Open a file in its default application. GPUI handles Linux portals and Wayland activation.
 pub(crate) fn open_path(path: &Path, cx: &mut gpui::App) {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -117,8 +107,7 @@ fn open_path_natively(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Replaces `destination` with an adjacent temporary file. Windows' standard
-/// `rename` refuses to overwrite an existing file, unlike POSIX rename.
+/// Atomically replace the destination with an adjacent temporary file.
 pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -154,9 +143,7 @@ pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> 
     }
 }
 
-/// Flushes the containing directory where the platform supports opening a
-/// directory as a file. MoveFileExW's WRITE_THROUGH flag provides the Windows
-/// equivalent for the replacement itself.
+/// Sync the parent directory on Unix. Windows uses MOVEFILE_WRITE_THROUGH during replacement.
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

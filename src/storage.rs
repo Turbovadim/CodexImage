@@ -20,14 +20,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const TRASH_TTL: Duration = Duration::from_secs(5 * 60);
-// Sized so a full-width card image at zoom 1 on a retina display (680 physical
-// px) is served entirely by its thumbnail, and so the canvas decodes the file's
-// own pixels with no resize. Full originals decode only past that zoom.
+// A full-width card at 1x zoom on a 2x display spans 680 physical pixels.
 pub const THUMBNAIL_MAX_DIMENSION: u32 = 680;
-// A second, tiny thumbnail (`s_`) embedded by the small card-sprite tiers and
-// painted at far-out zoom, where the media area is at most ~320 physical px.
-// Rasterizing hundreds of cards during a zoom-out then decodes ~40 KB files
-// instead of the full-size thumbnails.
+// Small sprites use the `s_` thumbnail at low zoom.
 pub const SPRITE_THUMBNAIL_MAX_DIMENSION: u32 = 320;
 const THUMBNAIL_SWEEP_VERSION: u8 = 2;
 
@@ -39,8 +34,7 @@ pub enum RepositoryEvent {
         node_id: String,
         text: String,
     },
-    /// Saving the board list failed. Emitted by the background writer, which
-    /// has no caller left to return an error to.
+    /// The background writer failed to save the boards.
     PersistFailed(String),
     /// A generation or chat started or finished.
     WorkChanged,
@@ -57,10 +51,7 @@ pub struct Repository {
 
 #[derive(Debug)]
 struct RepositoryState {
-    // Boards are copy-on-write so the background writer can snapshot a few
-    // cheap handles and serialize without holding the repository lock. A
-    // mutation only clones its board when a write of the previous revision is
-    // still in flight.
+    // Copy-on-write lets the writer serialize snapshots outside the lock.
     boards: Vec<Arc<Board>>,
     trash: HashMap<String, TrashEntry>,
 }
@@ -77,9 +68,7 @@ pub struct DataPaths {
     pub root: PathBuf,
     pub boards_file: PathBuf,
     pub images: PathBuf,
-    /// Per-image conditioning markers. Older versions also archived the raw
-    /// generation here; the directory keeps its name so their markers stay
-    /// valid.
+    /// Keep the legacy directory name so existing conditioning markers remain valid.
     pub conditioning_markers: PathBuf,
     pub workspaces: PathBuf,
     pub logs: PathBuf,
@@ -141,8 +130,6 @@ impl Repository {
         let mut boards = load_boards(&paths.boards_file)?;
         let mut changed = false;
         for board in &mut boards {
-            // Sizes outlive the nodes that used them; drop the leftovers so
-            // every save stops serializing them.
             let referenced: HashSet<&str> = board
                 .nodes
                 .iter()
@@ -179,8 +166,7 @@ impl Repository {
             }
         }
         let paths = Arc::new(paths);
-        // The startup migration runs before the app can observe anything, so
-        // it writes inline; every later save goes through the writer thread.
+        // Finish migration before starting the background writer.
         if changed {
             write_boards(&paths.boards_file, &boards)?;
         }
@@ -214,7 +200,7 @@ impl Repository {
             .map(|board| board.as_ref().clone())
     }
 
-    /// Cheap immutable board snapshot for background generation work.
+    /// Immutable snapshot for background generation.
     pub(crate) fn board_snapshot(&self, board_id: &str) -> Option<Arc<Board>> {
         self.inner
             .read()
@@ -236,6 +222,16 @@ impl Repository {
             .cloned()
     }
 
+    /// First board in switcher order, without building all summaries.
+    pub(crate) fn most_recent_board(&self) -> Option<Arc<Board>> {
+        self.inner
+            .read()
+            .boards
+            .iter()
+            .min_by_key(|board| std::cmp::Reverse(board_updated_at(board)))
+            .cloned()
+    }
+
     pub fn summaries(&self) -> Vec<BoardSummary> {
         let mut summaries: Vec<_> = self
             .inner
@@ -247,11 +243,7 @@ impl Repository {
                 BoardSummary {
                     id: board.id.clone(),
                     title: board.title.clone(),
-                    updated_at: nodes
-                        .iter()
-                        .map(|node| node.created_at)
-                        .max()
-                        .unwrap_or(board.created_at),
+                    updated_at: board_updated_at(board),
                     image_count: nodes.iter().map(|node| node.images.len()).sum(),
                     last_image: nodes
                         .iter()
@@ -477,8 +469,7 @@ impl Repository {
         Ok(())
     }
 
-    /// Mutates a node without cloning it for a return value. Generation event
-    /// handling uses this for frequent status, usage, and artifact updates.
+    /// Update a node without cloning it for the caller.
     pub(crate) fn mutate_node<T>(
         &self,
         board_id: &str,
@@ -580,8 +571,7 @@ impl Repository {
         })
     }
 
-    /// Appends one line to a card's side conversation, keeping the stored
-    /// transcript bounded; the prompt only ever carries its tail.
+    /// Append a chat message and trim the oldest messages to the storage limit.
     pub fn append_chat(
         &self,
         board_id: &str,
@@ -621,8 +611,7 @@ impl Repository {
         sprite_thumbnail_path_for(&path)
     }
 
-    /// Conditions generated images saved by older app versions in place. A
-    /// per-image marker makes the sweep a one-time cost.
+    /// Condition older images in place once per image.
     pub fn condition_existing_generated_images(&self) {
         if !crate::generation::conditioner::enabled() {
             return;
@@ -682,24 +671,16 @@ impl Repository {
         result.with_context(|| format!("failed to condition {}", source.display()))
     }
 
-    /// Re-creates the thumbnails of every image a board still shows when they
-    /// are not what `create_thumbnail` writes today: smaller or larger than
-    /// the current sizes, or 16-bit. Then announces a change so open views
-    /// pick the new files up. A one-time sweep after upgrades that change the
-    /// thumbnail format; run it on a background thread, it decodes every
-    /// affected original.
+    /// Rebuild referenced thumbnails with stale dimensions or bit depth.
+    /// Run on a background thread because this decodes the affected originals.
     pub fn refresh_stale_thumbnails(&self) {
-        // Imports always create both current thumbnail sizes. This versioned
-        // marker turns the upgrade scan into the one-time pass its contract
-        // promises, while a dimension or algorithm change gets a new marker.
+        // Change the marker version when the thumbnail algorithm changes.
         let marker = self.paths.images.join(format!(
             ".thumbnail-sweep-v{THUMBNAIL_SWEEP_VERSION}-{THUMBNAIL_MAX_DIMENSION}-{SPRITE_THUMBNAIL_MAX_DIMENSION}"
         ));
         if marker.is_file() {
             return;
         }
-        // Images no node refers to are never displayed, and a long-lived
-        // board directory holds far more of those than live ones.
         let referenced: HashSet<PathBuf> = {
             let state = self.inner.read();
             state
@@ -729,8 +710,6 @@ impl Repository {
                 complete = false;
                 continue;
             };
-            // A missing or unreadable thumbnail beside a readable original
-            // counts as stale and is rebuilt.
             let current = |candidate: &Path, target: u32| {
                 thumbnail_header(candidate).is_some_and(|(long_edge, eight_bit)| {
                     eight_bit && long_edge <= target && long_edge >= width.max(height).min(target)
@@ -752,8 +731,7 @@ impl Repository {
             let _ = write_marker(&marker, b"complete\n");
         }
         if regenerated {
-            // Thumbnail paths held by the view must be resolved again after a
-            // sweep replaces files in place.
+            // Invalidate cached paths after replacing thumbnails in place.
             let _ = self.events.try_send(RepositoryEvent::ImagesRewritten);
         }
     }
@@ -826,8 +804,7 @@ impl Repository {
         let destination = directory.join(&name);
         let marker = self.conditioning_marker_path(board_id, &destination)?;
         let result = (|| -> Result<String> {
-            // Only the conditioned image is stored; Codex keeps the raw file
-            // in its own generated-images directory.
+            // Codex retains the original in its generated-images directory.
             let applied =
                 crate::generation::conditioner::condition_generated_image(source, &destination)?;
             if !applied {
@@ -857,8 +834,7 @@ impl Repository {
             .join(format!("{}.conditioned-v1", name.to_string_lossy())))
     }
 
-    /// Copies `source` into the board's image directory under a fresh name and
-    /// builds its thumbnail, returning the stored path and its `/images/…` URL.
+    /// Import an image and its thumbnails, returning the stored path and URL.
     fn copy_into_board(&self, board_id: &str, source: &Path) -> Result<(PathBuf, String)> {
         let directory = self.paths.images.join(board_id);
         fs::create_dir_all(&directory)?;
@@ -877,8 +853,7 @@ impl Repository {
         Ok((destination, url))
     }
 
-    /// Remembers image pixel sizes so later opens skip the header reads. Saved
-    /// without an event: nothing a view draws changes, it just loads faster.
+    /// Cache image dimensions without triggering a redraw.
     pub fn record_image_sizes(
         &self,
         board_id: &str,
@@ -893,18 +868,25 @@ impl Repository {
         self.writer.request();
     }
 
-    /// Queues the mutated state for saving and tells open views to re-read it.
-    /// Saving is deliberately not awaited: it happens on the writer thread so
-    /// no caller — least of all the render thread — blocks on `fsync`.
+    /// Queue a save and notify open views immediately.
     fn persist_and_notify(&self) {
         self.writer.request();
         let _ = self.events.try_send(RepositoryEvent::Changed);
     }
 
-    /// Blocks until every mutation so far is on disk. Call before quitting.
+    /// Request a final save and wait for the writer or a timeout.
     pub fn flush(&self) {
         self.writer.flush();
     }
+}
+
+fn board_updated_at(board: &Board) -> i64 {
+    board
+        .nodes
+        .iter()
+        .map(|node| node.created_at)
+        .max()
+        .unwrap_or(board.created_at)
 }
 
 fn write_boards(path: &Path, boards: &[Board]) -> Result<()> {
@@ -918,8 +900,7 @@ fn load_boards(path: &Path) -> Result<Vec<Board>> {
     let bytes = fs::read(path)?;
     match serde_json::from_slice::<Vec<Board>>(&bytes) {
         Ok(mut boards) => {
-            // Older versions titled boards with the raw first 60 characters of
-            // the prompt, markdown and line breaks included.
+            // Legacy titles used the first 60 unformatted prompt characters.
             for board in &mut boards {
                 if looks_like_raw_prompt(&board.title) {
                     board.title = board_title_from_prompt(&board.title);
@@ -945,8 +926,7 @@ fn load_boards(path: &Path) -> Result<Vec<Board>> {
 
 const BOARD_TITLE_MAX_CHARS: usize = 48;
 
-/// Names a board after its first prompt: the first meaningful line with
-/// markdown syntax removed, shortened at a word boundary.
+/// Use the first meaningful prompt line, trimmed at a word boundary.
 pub(crate) fn board_title_from_prompt(prompt: &str) -> String {
     let line = prompt
         .lines()
@@ -954,7 +934,6 @@ pub(crate) fn board_title_from_prompt(prompt: &str) -> String {
         .find(|line| line.chars().any(char::is_alphanumeric))
         .unwrap_or_default();
     let mut title = line.as_str();
-    // "Ela — Character Prompt" reads better as "Ela — Character".
     for suffix in [" prompt", " Prompt", " PROMPT"] {
         if let Some(stripped) = title.strip_suffix(suffix)
             && stripped.chars().any(char::is_alphanumeric)
@@ -1045,8 +1024,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     result.with_context(|| format!("failed to save {}", path.display()))
 }
 
-/// Writes a marker whose loss only repeats cheap work, so it skips the two
-/// device flushes `atomic_write` pays.
+/// A lost marker only repeats the scan, so it needs no device flush.
 fn write_marker(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1062,14 +1040,11 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write(path, bytes)
 }
 
-/// Builds both display thumbnails beside `source`: `t_` at
-/// `THUMBNAIL_MAX_DIMENSION` and `s_` at `SPRITE_THUMBNAIL_MAX_DIMENSION`.
-/// Returns the source's pixel size, which the full decode here makes free to
-/// report.
+/// Build the display and sprite thumbnails and return the source dimensions in pixels.
 pub fn create_thumbnail(source: &Path) -> Result<[u32; 2]> {
     let image = decode(source)?;
     let size = [image.width(), image.height()];
-    // `thumbnail` scales up as readily as down; a small source keeps its size.
+    // Avoid upscaling small originals.
     let long_edge = size[0].max(size[1]);
     let thumbnail_edge = THUMBNAIL_MAX_DIMENSION.min(long_edge);
     let sprite_edge = SPRITE_THUMBNAIL_MAX_DIMENSION.min(long_edge);
@@ -1080,8 +1055,7 @@ pub fn create_thumbnail(source: &Path) -> Result<[u32; 2]> {
     Ok(size)
 }
 
-/// Builds only the `s_` sprite thumbnail, downscaling the existing `t_` file
-/// so a sweep never has to decode the full original twice.
+/// Rebuild the sprite from the display thumbnail to avoid decoding the original.
 fn create_sprite_thumbnail(source: &Path) -> Result<()> {
     let thumbnail = thumbnail_path_for(source).context("image had no file name")?;
     let sprite = decode(&thumbnail)?.thumbnail(
@@ -1091,8 +1065,7 @@ fn create_sprite_thumbnail(source: &Path) -> Result<()> {
     save_thumbnail(sprite, source, sprite_thumbnail_path_for(source))
 }
 
-/// A stored thumbnail's long edge and whether its channels are 8-bit, read
-/// from the header alone.
+/// Read the long edge and 8-bit channel flag from the thumbnail header.
 fn thumbnail_header(path: &Path) -> Option<(u32, bool)> {
     use image::{ColorType, ImageDecoder};
     let decoder = image::ImageReader::open(path)
@@ -1116,10 +1089,7 @@ fn decode(path: &Path) -> Result<image::DynamicImage> {
         .with_context(|| format!("failed to decode {}", path.display()))
 }
 
-/// Saves a thumbnail as 8-bit and seeds the decoded cache with its pixels.
-/// Conditioned originals are 16-bit, which would double a thumbnail's bytes
-/// and decode time for no visible gain. Seeding the cache here makes the
-/// first canvas paint of a fresh generation a sidecar hit instead of a decode.
+/// Store 8-bit thumbnails and seed the decoded cache for the first paint.
 fn save_thumbnail(
     image: image::DynamicImage,
     source: &Path,
@@ -1451,7 +1421,6 @@ mod tests {
             .nodes
             .push(card);
         repository.flush();
-        // Model a change in memory that hasn't been persisted.
         board_mut(&mut repository.inner.write(), &id).unwrap().nodes[0]
             .images
             .clear();
@@ -1488,9 +1457,6 @@ mod tests {
         assert!(repository.board(&board.id).unwrap().nodes.is_empty());
     }
 
-    /// Board mutations arrive from the main thread and from every generation
-    /// worker at once, and they no longer write the file themselves. Closing
-    /// the repository must still leave every one of them on disk.
     #[test]
     fn concurrent_mutations_all_survive_a_reopen() {
         let directory = TempDir::new().unwrap();
@@ -1552,7 +1518,6 @@ mod tests {
         let (reopened, _) = repository(&directory);
         let sizes = reopened.board(&board.id).unwrap().image_sizes;
         assert_eq!(sizes.get(&imported), Some(&[48, 32]));
-        // A size no node refers to is dropped rather than saved forever.
         assert!(!sizes.contains_key("/images/orphan"));
     }
 
@@ -1585,7 +1550,6 @@ mod tests {
         let thumbnail = repository
             .thumbnail_path(&board.id, &node.attachments[0])
             .unwrap();
-        // A small source keeps its own size instead of being scaled up.
         assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (48, 32));
 
         DynamicImage::ImageRgba8(RgbaImage::new(900, 600))
@@ -1642,7 +1606,6 @@ mod tests {
         assert!(!node.attachments.contains(&edited.attachments[1]));
         assert!(open.image_path(&board.id, &edited.attachments[1]).is_some());
 
-        // A plain retry leaves the references alone.
         let retried = open
             .regenerate_node(&board.id, &node.id, None, None, None)
             .unwrap();
@@ -1666,7 +1629,6 @@ mod tests {
         assert!(marker.exists());
         assert!(!marker.with_file_name(stored.file_name().unwrap()).exists());
         assert_eq!(image::open(&stored).unwrap().color(), ColorType::Rgba16);
-        // Thumbnails stay 8-bit: a 16-bit PNG doubles their decode time.
         let thumbnail = super::thumbnail_path_for(&stored).unwrap();
         assert_eq!(image::open(thumbnail).unwrap().color(), ColorType::Rgba8);
     }

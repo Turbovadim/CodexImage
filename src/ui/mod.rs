@@ -1,4 +1,5 @@
 mod app;
+mod board_images;
 mod canvas;
 mod canvas_view;
 mod card;
@@ -23,6 +24,8 @@ mod lightbox;
 mod node_actions;
 mod overlays;
 mod settings_panel;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod tooltip;
 

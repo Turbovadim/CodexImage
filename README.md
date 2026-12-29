@@ -5,7 +5,7 @@ card. Branching a result adds a child card, so the parent prompt and every edit
 stay visible.
 
 It is a native macOS, Windows, and Linux app built with
-[Zed's GPUI](https://github.com/zed-industries/zed). It calls the Codex CLI
+[GPUI Bisquit](https://github.com/Bisquit-Host/gpui-bisquit). It calls the Codex CLI
 through your logged-in ChatGPT account. You do not need a separate API key.
 
 ## Install on macOS
@@ -65,10 +65,10 @@ its full process tree.
 
 ## Run from source
 
-Clone the repository, log in to the Codex CLI, then run on either platform:
+Clone the repository, log in to the Codex CLI, then run the desktop app:
 
 ```bash
-cargo run --release
+cargo run --locked --release --bin codex-image
 ```
 
 Build the app bundle with:

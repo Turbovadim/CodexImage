@@ -1,14 +1,4 @@
-//! The single background writer behind `boards.json`.
-//!
-//! Board mutations arrive from the GPUI main thread (dragging, renaming,
-//! creating boards) and from every generation worker thread at once. Letting
-//! each caller serialize and `fsync` its own copy was wrong twice over: the
-//! main thread stalled on two `fsync`s per drag-release, and two racing
-//! callers could commit out of order, leaving a stale board list on disk.
-//!
-//! Instead every mutation just bumps a revision. One writer thread serializes
-//! the *current* state shortly after it falls behind, so a burst of updates
-//! collapses into a single write and the newest state always lands last.
+//! A single writer coalesces revisions and commits `boards.json` in order.
 
 use super::{RepositoryEvent, RepositoryState, atomic_write};
 use crate::model::Board;
@@ -21,31 +11,24 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long `flush` waits for the writer before giving up, so a wedged disk
-/// cannot keep the app from quitting.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the writer waits after the first request of a burst. One job step
-/// is several mutations a few milliseconds apart, and each write is a full
-/// serialization plus two device flushes.
+/// Batch generation updates that arrive a few milliseconds apart.
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct Queue {
-    /// The newest revision a caller has asked to see on disk.
     requested: u64,
-    /// The newest revision the writer has durably written.
+    /// Last attempted revision, including failed writes.
     written: u64,
-    /// How many times the file was actually rewritten, which is what makes
-    /// request coalescing observable to tests.
+    /// Write attempts, counted for the coalescing tests.
     writes: u64,
-    /// A `flush` is waiting, so the pending write must not be debounced.
+    /// An explicit flush bypasses the debounce.
     flushing: bool,
     shutdown: bool,
 }
 
 struct Shared {
     queue: Mutex<Queue>,
-    /// Signals the writer that `requested` moved, and waiters that `written` did.
     changed: Condvar,
 }
 
@@ -55,9 +38,7 @@ pub(super) struct BoardWriter {
 }
 
 impl BoardWriter {
-    /// Starts the writer for `boards_file`. Failures are reported through
-    /// `events` rather than to the caller that happened to trigger the write,
-    /// which by then has usually already returned.
+    /// Report background save failures through `events`.
     pub(super) fn spawn(
         state: Arc<RwLock<RepositoryState>>,
         boards_file: PathBuf,
@@ -75,27 +56,22 @@ impl BoardWriter {
         Self { shared, handle }
     }
 
-    /// Asks for the current state to reach disk. Returns immediately.
     pub(super) fn request(&self) {
         let mut queue = self.shared.queue.lock();
         queue.requested += 1;
         self.shared.changed.notify_all();
     }
 
-    /// How many times the boards file has been rewritten.
     #[cfg(test)]
     pub(super) fn writes(&self) -> u64 {
         self.shared.queue.lock().writes
     }
 
-    /// Blocks until every mutation made so far is durable, or until
-    /// `FLUSH_TIMEOUT` elapses. Used on quit and by tests.
+    /// Wait for a write attempt, shutdown, or a timeout.
     pub(super) fn flush(&self) {
         let mut queue = self.shared.queue.lock();
-        // This forced revision is also a synchronization barrier. A mutation
-        // may have released the repository write lock but not reached
-        // `request` yet; the writer's snapshot will wait for that lock and
-        // include the mutation even when shutdown interleaves at that point.
+        // Force a snapshot in case a mutation released the state lock
+        // but has not reached `request` yet.
         queue.requested += 1;
         queue.flushing = true;
         let target = queue.requested;
@@ -152,10 +128,7 @@ fn run(
             queue.requested
         };
 
-        // Read the state *after* observing `target`, so what lands on disk is
-        // never older than the revision that was asked for. Cloning the Arc
-        // handles releases the repository lock before the expensive JSON
-        // serialization and disk write.
+        // Snapshot after reading `target` and release the lock before encoding.
         let boards = state.read().boards.clone();
         let result = serde_json::to_vec_pretty(&BoardSnapshot(&boards))
             .map_err(anyhow::Error::from)
@@ -170,8 +143,7 @@ fn run(
 
         match result {
             Ok(()) => reported_failure = false,
-            // Only the first failure of a run is announced; a full disk would
-            // otherwise bury the user under one toast per mutation.
+            // Report one error per run of failed writes.
             Err(error) if !reported_failure => {
                 reported_failure = true;
                 let _ = events.try_send(RepositoryEvent::PersistFailed(error.to_string()));
@@ -181,8 +153,7 @@ fn run(
     }
 }
 
-/// Serializes the pointed-to boards as the same JSON array used on disk. The
-/// serde `rc` feature is deliberately unnecessary for this internal wrapper.
+/// Serialize shared boards without enabling Serde's `rc` feature.
 struct BoardSnapshot<'a>(&'a [Arc<Board>]);
 
 impl Serialize for BoardSnapshot<'_> {
@@ -198,9 +169,7 @@ impl Serialize for BoardSnapshot<'_> {
     }
 }
 
-/// Serializes board-directory deletion onto one detached worker. Deleting a
-/// board stays non-blocking for GPUI without creating an unbounded thread for
-/// every click.
+/// Queue board directory deletions on one worker.
 pub(super) struct CleanupWorker {
     requests: mpsc::Sender<CleanupRequest>,
 }
@@ -257,9 +226,6 @@ mod tests {
         }))
     }
 
-    /// The writer snapshots the board list at write time, not at request time.
-    /// This is what makes the final forced revision safe: it cannot commit a
-    /// board list older than a mutation that already holds the state lock.
     #[test]
     fn a_flush_persists_state_mutated_after_the_request() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
@@ -276,8 +242,6 @@ mod tests {
         assert!(written.contains("second"), "{written}");
     }
 
-    /// A burst of mutations — a generation writing usage, images, and status
-    /// within a few milliseconds — must not become a burst of `fsync`s.
     #[test]
     fn a_burst_of_requests_collapses_into_few_writes() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
@@ -311,7 +275,6 @@ mod tests {
     #[test]
     fn write_failures_are_announced_once() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
-        // A directory where the boards file should be makes every write fail.
         let boards_file = directory.path().join("boards.json");
         std::fs::create_dir(&boards_file).expect("blocking directory");
         let (sender, receiver) = async_channel::unbounded();

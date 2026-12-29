@@ -1,5 +1,3 @@
-//! Generation settings and on-demand cleanup of unused board images.
-
 use super::app::{AppView, Overlay};
 use super::dialog::{
     ButtonKind, button, field, footer, header, hint, panel, present, scrim, segment, segmented,
@@ -39,7 +37,6 @@ fn storage_size(bytes: u64) -> String {
     }
 }
 
-/// One setting: its name on the left, explained by a tooltip, and its control.
 fn row(label: &'static str, explanation: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
@@ -61,8 +58,6 @@ fn row(label: &'static str, explanation: &'static str, control: impl IntoElement
         .child(div().flex_1().min_w_0().flex().child(control))
 }
 
-/// A line of the model list: a check mark on the chosen one, the name, and
-/// whatever Codex says about it.
 fn model_row(
     id: impl Into<SharedString>,
     name: impl Into<SharedString>,
@@ -117,7 +112,6 @@ impl AppView {
             input.select_content(cx);
         });
         self.overlay = Overlay::Settings;
-        // The id field only shows while Codex has not listed any models.
         if self.codex_models.is_empty() {
             window.focus(&self.modal_input.focus_handle(cx), cx);
         }
@@ -253,8 +247,7 @@ impl AppView {
         control.child(text)
     }
 
-    /// Asks Codex for its models in the background. A refresh already in
-    /// flight is reused, and a failed one keeps the last list.
+    /// Reuse an in-flight request and keep the last successful model list on failure.
     pub(super) fn refresh_codex_models(&mut self, cx: &mut Context<Self>) {
         if self.codex_models_task.is_some() {
             return;
@@ -276,8 +269,7 @@ impl AppView {
         }));
     }
 
-    /// The listed model a generation would use: the chosen one, or the CLI's
-    /// default when none is chosen.
+    /// An empty model ID selects the CLI default.
     fn listed_model(&self, model: &str) -> Option<&CodexModel> {
         self.codex_models.iter().find(|listed| {
             if model.is_empty() {
@@ -288,7 +280,6 @@ impl AppView {
         })
     }
 
-    /// The header label: the model's display name plus any effort override.
     pub(super) fn model_summary(&self) -> String {
         let settings = self.engine.settings().get();
         let name = self
@@ -302,8 +293,7 @@ impl AppView {
         }
     }
 
-    /// Selects `model` (empty for the CLI default) and drops an effort override
-    /// the new model does not offer.
+    /// Clear the effort override if the new model does not support it.
     fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
         let effort = self.engine.settings().get().reasoning_effort;
         let keep_effort = effort.is_empty()
@@ -323,8 +313,6 @@ impl AppView {
         );
     }
 
-    /// Writes one settings change and reports a failed save instead of letting
-    /// the UI drift away from what the next generation would actually use.
     pub(super) fn change_settings(
         &mut self,
         change: impl FnOnce(&mut SettingsData),
@@ -445,8 +433,7 @@ impl AppView {
         )
     }
 
-    /// One row per model Codex lists. Until it lists any, a free-text id
-    /// field stands in so a missing or signed-out CLI never blocks the choice.
+    /// Allow manual model IDs when the CLI cannot list models.
     fn render_model_choices(
         &self,
         settings: &SettingsData,
@@ -471,7 +458,6 @@ impl AppView {
                 )
                 .into_any_element();
         }
-        // The list scrolls rather than pushing the dialog past a short window.
         let max_height =
             (f32::from(window.viewport_size().height) - 374.).max(4. * MODEL_ROW_HEIGHT);
         let default_model = self

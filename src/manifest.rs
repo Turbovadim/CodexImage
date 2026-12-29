@@ -98,8 +98,7 @@ fn file_url_path(mut value: String) -> PathBuf {
     PathBuf::from(value)
 }
 
-/// Checks two paths that the caller has already canonicalized. Generation
-/// polling uses this to avoid repeating filesystem lookups for every image.
+/// Checks containment of two already canonicalized paths.
 pub(crate) fn is_canonical_path_inside(root: &Path, candidate: &Path) -> bool {
     candidate != root && candidate.starts_with(root)
 }

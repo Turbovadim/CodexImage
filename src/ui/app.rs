@@ -1,10 +1,6 @@
-//! The application window: board state, overlays, input handling, and the
-//! element tree that hosts the painted canvas.
-
+use super::board_images::BoardImages;
 use super::canvas_view::{CameraGlide, CanvasScene, DragState, MinimapScene};
-use super::card::{
-    CanvasImageAsset, CanvasNode, PROMPT_WRAP_COLUMNS, card_height, output_layout, wrap_prompt,
-};
+use super::card::{CanvasNode, PROMPT_WRAP_COLUMNS, card_height, output_layout, wrap_prompt};
 use super::composer::ComposerTarget;
 use super::image_cache::{
     CARD_SPRITE_CACHE_BUDGET, CardSpriteCache, DECODED_IMAGE_CACHE_BUDGET, DecodedImageCache,
@@ -19,9 +15,7 @@ use super::theme;
 use crate::APP_NAME;
 use crate::generation::{CodexModel, GenerationEngine};
 use crate::model::{Board, BoardNode, ChatMessage};
-use crate::storage::{
-    RepositoryEvent, create_thumbnail, sprite_thumbnail_path_for, thumbnail_path_for,
-};
+use crate::storage::RepositoryEvent;
 use anyhow::{Context as _, Result};
 use gpui::{
     App, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable, ListAlignment,
@@ -34,8 +28,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long the window stays hidden before its decoded images and card
-/// sprites are dropped.
 const HIDDEN_RELEASE_DELAY: Duration = Duration::from_secs(5);
 
 pub(super) enum Overlay {
@@ -46,102 +38,23 @@ pub(super) enum Overlay {
     EditNode(NodeEdit),
     RenameBoard(String),
     NodeText(String),
-    /// The conversation about one card, by node id.
     Chat(String),
     Settings,
     QuitConfirm,
 }
 
-/// The open prompt editor and the reference images it will save: the node's
-/// stored ones still kept, then files added while editing.
 pub(super) struct NodeEdit {
     pub(super) node_id: String,
     pub(super) kept: Vec<String>,
     pub(super) added: Vec<PathBuf>,
 }
 
-pub(super) struct ImageAsset {
-    pub(super) original: PathBuf,
-    pub(super) thumbnail: PathBuf,
-    /// The tiny `s_` thumbnail, falling back to `thumbnail` until it exists.
-    pub(super) sprite: PathBuf,
-}
-
-/// What one background image job resolved, applied on the main thread.
-struct ResolvedImage {
-    url: String,
-    thumbnail: Option<PathBuf>,
-    sprite: Option<PathBuf>,
-    /// Pixel size read for an image the board had not recorded yet.
-    size: Option<[u32; 2]>,
-}
-
-/// Thumbnail encoding and header reads for one image, performed off the render
-/// thread so a finished generation never stalls the canvas.
-struct ImageJob {
-    url: String,
-    original: PathBuf,
-    thumbnail: Option<PathBuf>,
-    read_size: bool,
-}
-
-fn resolve_image_job(job: ImageJob) -> ResolvedImage {
-    let mut thumbnail = job.thumbnail.filter(|path| path.exists());
-    let mut size = None;
-    if thumbnail.is_none()
-        && let Ok(created) = create_thumbnail(&job.original)
-    {
-        thumbnail = thumbnail_path_for(&job.original).filter(|path| path.exists());
-        size = Some(created);
+fn sync_list(list: &ListState, count: usize) {
+    if list.item_count() == count {
+        list.remeasure();
+    } else {
+        list.reset(count);
     }
-    let sprite = sprite_thumbnail_path_for(&job.original).filter(|path| path.exists());
-    if job.read_size && size.is_none() {
-        size = image::image_dimensions(&job.original)
-            .ok()
-            .map(|(width, height)| [width, height]);
-    }
-    ResolvedImage {
-        url: job.url,
-        thumbnail,
-        sprite,
-        size,
-    }
-}
-
-/// A cold board decodes every original here at ~11 ms each, so the batch is
-/// spread over the cores. Bounding the workers by core count also bounds how
-/// many full-resolution decodes are in memory at once.
-fn resolve_image_jobs(batch: Vec<ImageJob>) -> Vec<ResolvedImage> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(batch.len());
-    let jobs = std::sync::Mutex::new(batch.into_iter());
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut resolved = Vec::new();
-                    loop {
-                        // Taken in its own statement: a `while let` on the
-                        // lock would hold it through the job and run the
-                        // batch one image at a time.
-                        let job = jobs.lock().unwrap().next();
-                        let Some(job) = job else { break };
-                        resolved.push(resolve_image_job(job));
-                    }
-                    resolved
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap_or_default())
-            .collect()
-    })
-}
-
-fn ratio_of([width, height]: [u32; 2]) -> Option<f32> {
-    (width > 0 && height > 0).then(|| width as f32 / height as f32)
 }
 
 fn board_snapshots_equal(left: Option<&Arc<Board>>, right: Option<&Arc<Board>>) -> bool {
@@ -154,7 +67,6 @@ fn board_snapshots_equal(left: Option<&Arc<Board>>, right: Option<&Arc<Board>>) 
 
 pub(super) struct AppView {
     pub(super) engine: GenerationEngine,
-    pub(super) board_id: Option<String>,
     pub(super) board: Option<Arc<Board>>,
     pub(super) prompt: Entity<TextInput>,
     pub(super) modal_input: Entity<TextInput>,
@@ -163,8 +75,7 @@ pub(super) struct AppView {
     pub(super) focus: FocusHandle,
     pub(super) lightbox_focus: FocusHandle,
     pub(super) overlay: Overlay,
-    /// Cards the next generation branches from: the first is the parent, the
-    /// rest are combined with it.
+    /// The first target is the parent. Additional targets supply images to combine.
     pub(super) targets: Vec<ComposerTarget>,
     pub(super) attachments: Vec<PathBuf>,
     pub(super) pending_attachment_writes: usize,
@@ -173,12 +84,8 @@ pub(super) struct AppView {
     pub(super) count: usize,
     pub(super) activity: HashMap<String, String>,
     pub(super) hovered_node: Option<String>,
-    /// When the hovered card's action bar appeared, for its entrance animation.
     pub(super) toolbar_appeared_at: Option<std::time::Instant>,
-    /// The card whose action bar is fading out after the pointer left it.
     pub(super) toolbar_exit: Option<(String, std::time::Instant)>,
-    /// Whether the boards dropdown was open last frame, and when it closed,
-    /// so it can fold away instead of vanishing.
     pub(super) boards_was_open: bool,
     pub(super) boards_closed_at: Option<std::time::Instant>,
     pub(super) hovered_toolbar_button: Option<usize>,
@@ -190,17 +97,11 @@ pub(super) struct AppView {
     pub(super) canvas_scene: Arc<CanvasScene>,
     pub(super) canvas_nodes: Arc<Vec<Arc<CanvasNode>>>,
     pub(super) minimap_scene: Option<MinimapScene>,
-    /// Rows for whichever overlay is open. Building them walks every node of
-    /// every board, so they are derived when the data changes rather than on
-    /// every frame. The board switcher keeps its last rows while refreshing.
+    /// Keep the previous rows visible while the switcher refreshes.
     pub(super) board_rows: Arc<Vec<BoardRow>>,
     board_rows_task: Option<Task<()>>,
     pub(super) gallery_rows: Arc<Vec<GalleryRow>>,
-    /// The open card conversation, derived like the other overlay rows so the
-    /// render pass never walks the board for it.
     pub(super) chat_rows: Arc<Vec<ChatMessage>>,
-    /// What the installed Codex CLI offers, refreshed at startup and whenever
-    /// settings open. Empty until the first answer arrives.
     pub(super) codex_models: Arc<Vec<CodexModel>>,
     pub(super) codex_models_task: Option<Task<()>>,
     pub(super) storage: StorageStatus,
@@ -208,10 +109,7 @@ pub(super) struct AppView {
     pub(super) sprite_cache: Entity<CardSpriteCache>,
     pub(super) gallery_list_state: ListState,
     pub(super) chat_list_state: ListState,
-    pub(super) image_ratios: HashMap<String, f32>,
-    pub(super) image_assets: HashMap<String, ImageAsset>,
-    pending_image_jobs: HashSet<String>,
-    image_metadata_tasks: Vec<Task<()>>,
+    pub(super) images: BoardImages,
     pub(super) camera_x: f32,
     pub(super) camera_y: f32,
     pub(super) zoom: f32,
@@ -219,10 +117,8 @@ pub(super) struct AppView {
     pub(super) zoom_settled: bool,
     pub(super) zoom_settle_task: Option<Task<()>>,
     pub(super) running_tick_task: Option<Task<()>>,
-    /// Drops the render caches once the window has stayed hidden for a while.
     hidden_release_task: Option<Task<()>>,
     repository_task: Option<Task<()>>,
-    /// Holds an idle-sleep assertion while any Codex process runs.
     idle_sleep_guard: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     pub(super) drag: Option<DragState>,
@@ -231,8 +127,7 @@ pub(super) struct AppView {
 impl Drop for AppView {
     fn drop(&mut self) {
         let pending = self.pending_attachments_dir();
-        // Synchronous on purpose: the view drops during quit, and a detached
-        // task started here would race process exit and leak the files.
+        // A detached cleanup task could be cancelled during shutdown.
         for path in self.attachments.drain(..) {
             if path.starts_with(&pending) {
                 let _ = std::fs::remove_file(path);
@@ -241,7 +136,6 @@ impl Drop for AppView {
     }
 }
 
-/// Persists the window's frame and macOS Space; a no-op on other platforms.
 fn save_window_state(window: &Window, path: &std::path::Path) {
     if let Some(state) = window.native_window_state()
         && let Err(error) = crate::storage::atomic_write(path, &state)
@@ -254,8 +148,6 @@ pub fn run() -> Result<()> {
     let (sender, receiver) = async_channel::bounded(1_024);
     let repository = crate::storage::Repository::open(sender)?;
     crate::disk_cache::init(repository.paths().root.join("decoded-cache"));
-    // One sequential background pass archives and conditions legacy generated
-    // images once, then catches up thumbnails created by older versions.
     let sweeper = repository.clone();
     std::thread::spawn(move || {
         sweeper.condition_existing_generated_images();
@@ -265,16 +157,14 @@ pub fn run() -> Result<()> {
     let engine = GenerationEngine::new(repository);
     let resolver = engine.clone();
     std::thread::spawn(move || resolver.resolve_codex());
-    let engine_for_quit = engine.clone();
     application()
         .with_assets(super::icons::Assets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
             configure_menus(cx);
-            let quit_engine = engine_for_quit.clone();
+            let quit_engine = engine.clone();
             cx.on_app_quit(move |_| {
-                // GPUI only gives quit futures 200 ms. Finish the durable flush
-                // before returning a future so shutdown cannot cut it short.
+                // Flush synchronously before GPUI starts its quit timeout.
                 quit_engine.stop_all_for_quit();
                 async {}
             })
@@ -301,15 +191,12 @@ pub fn run() -> Result<()> {
                     ..Default::default()
                 },
                 {
-                    let engine = engine.clone();
-                    let receiver = receiver.clone();
                     let window_state_path = window_state_path.clone();
                     move |window, cx| {
                         if let Ok(state) = std::fs::read(&window_state_path) {
                             window.restore_native_window_state(&state);
                         }
                         let view = cx.new(|cx| AppView::new(engine, receiver, window, cx));
-                        window.focus(&view.focus_handle(cx), cx);
                         window.on_window_should_close(cx, {
                             let weak = view.downgrade();
                             let window_state_path = window_state_path.clone();
@@ -339,7 +226,7 @@ pub fn run() -> Result<()> {
                 let window = opening.await.expect("failed to open CodexImage window");
                 cx.update(move |cx| {
                     cx.on_app_quit(move |cx| {
-                        // Fails harmlessly when the window already closed and saved itself.
+                        // The window may have saved its state on close.
                         let _ = window.update(cx, |_, window, _| {
                             save_window_state(window, &window_state_path);
                         });
@@ -367,12 +254,9 @@ impl AppView {
         let chat_input = cx.new(|cx| TextInput::auto_growing("Ask about this card…", 6, cx));
         let image_cache = cx.new(|cx| DecodedImageCache::new(DECODED_IMAGE_CACHE_BUDGET, cx));
         let sprite_cache = cx.new(|cx| CardSpriteCache::new(CARD_SPRITE_CACHE_BUDGET, cx));
-        // Activation follows keyboard focus, not visibility. It only controls
-        // elapsed-time updates; true occlusion owns the GPU cache lifetime below.
+        // Focus controls timers. Visibility controls cache release.
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
-                // Restart a visible running card's timer after the window becomes
-                // active. `render_canvas` decides whether a tick is needed.
                 cx.notify();
             } else {
                 view.running_tick_task.take();
@@ -391,21 +275,15 @@ impl AppView {
             }
         });
         let search_subscription = cx.observe(&search_input, |_, _, cx| cx.notify());
-        let summaries = engine.repository().summaries();
-        let board_id = summaries.first().map(|summary| summary.id.clone());
-        let board = board_id
-            .as_deref()
-            .and_then(|id| engine.repository().board_snapshot(id));
+        let board = engine.repository().most_recent_board();
         let gallery_list_state = ListState::new(
             board.as_ref().map_or(0, |board| board.nodes.len()),
             ListAlignment::Top,
             px(600.),
         );
-        // Bottom-aligned so a conversation always opens on its latest turn.
         let chat_list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
         let mut view = Self {
             engine,
-            board_id,
             board,
             prompt,
             modal_input,
@@ -446,10 +324,7 @@ impl AppView {
             sprite_cache,
             gallery_list_state,
             chat_list_state,
-            image_ratios: HashMap::new(),
-            image_assets: HashMap::new(),
-            pending_image_jobs: HashSet::new(),
-            image_metadata_tasks: Vec::new(),
+            images: BoardImages::default(),
             camera_x: 80.,
             camera_y: 90.,
             zoom: 1.,
@@ -506,15 +381,12 @@ impl AppView {
         match visibility {
             WindowVisibility::Hidden => {
                 self.running_tick_task.take();
-                // A quick app switch or Space change comes straight back;
-                // dropping everything at once would re-decode and
-                // re-rasterize the whole viewport for nothing.
+                // Avoid flushing caches during brief app or Space switches.
                 self.hidden_release_task = Some(cx.spawn_in(window, async move |weak, cx| {
                     cx.background_executor().timer(HIDDEN_RELEASE_DELAY).await;
                     let _ = weak.update_in(cx, |view, window, cx| {
                         if view.clear_render_caches(window, cx) {
-                            // Invalidate the retained scene so it cannot keep
-                            // using atlas entries removed by either cache.
+                            // The retained scene can still reference evicted atlas entries.
                             window.refresh();
                         }
                     });
@@ -522,7 +394,6 @@ impl AppView {
             }
             WindowVisibility::Visible => {
                 self.hidden_release_task.take();
-                // Images and sprites repopulate on demand in the next render.
                 self.image_cache
                     .update(cx, |cache, _| cache.begin_restore());
                 cx.notify();
@@ -531,8 +402,6 @@ impl AppView {
         }
     }
 
-    /// Idle sleep would stall every Codex run, so the Mac stays awake while
-    /// any generation or chat is working.
     fn sync_idle_sleep(&mut self, cx: &mut Context<Self>) {
         let busy = self.engine.is_busy();
         if busy == self.idle_sleep_guard.is_some() {
@@ -578,14 +447,14 @@ impl AppView {
 
         if images_rewritten {
             self.clear_render_caches(window, cx);
-            self.reset_image_metadata();
+            self.images = BoardImages::default();
             changed = true;
         }
         if changed {
             let next_board = self
-                .board_id
-                .as_deref()
-                .and_then(|id| self.engine.repository().board_snapshot(id));
+                .board
+                .as_ref()
+                .and_then(|board| self.engine.repository().board_snapshot(&board.id));
             let board_changed = !board_snapshots_equal(self.board.as_ref(), next_board.as_ref());
             if board_changed || images_rewritten {
                 self.board = next_board;
@@ -593,8 +462,6 @@ impl AppView {
                 self.refresh_layout(cx);
                 visual_change = true;
             } else if matches!(self.overlay, Overlay::Boards) {
-                // A different board changed. Only the switcher's summaries can
-                // have changed; the open canvas remains byte-for-byte equal.
                 self.refresh_overlay_data(cx);
                 visual_change = true;
             }
@@ -606,9 +473,6 @@ impl AppView {
         }
     }
 
-    /// Rebuilds the derived board state. Cards whose node, layout, and images
-    /// are all unchanged are carried over wholesale, so a single finished
-    /// generation does not re-wrap every prompt or re-encode every sprite.
     pub(super) fn refresh_layout(&mut self, cx: &mut Context<Self>) {
         let nodes = self
             .board
@@ -616,14 +480,20 @@ impl AppView {
             .map_or(&[][..], |board| board.nodes.as_slice());
         let cards: Vec<_> = nodes
             .iter()
-            .map(|node| {
+            .enumerate()
+            .map(|(index, node)| {
                 let previous = self
-                    .canvas_scene
-                    .by_id
-                    .get(&node.id)
-                    .map(|&i| &self.canvas_nodes[i]);
+                    .canvas_nodes
+                    .get(index)
+                    .filter(|card| card.node.id == node.id)
+                    .or_else(|| {
+                        self.canvas_scene
+                            .by_id
+                            .get(&node.id)
+                            .map(|&i| &self.canvas_nodes[i])
+                    });
                 let expanded = self.expanded_prompts.contains(&node.id);
-                let output_layout = output_layout(node, &self.image_ratios);
+                let output_layout = output_layout(node, &self.images.ratios);
                 if let Some(card) = previous
                     && card.expanded == expanded
                     && card.output_layout == output_layout
@@ -644,10 +514,20 @@ impl AppView {
                     prompt_lines,
                     output_layout,
                     expanded,
-                    |url| self.canvas_image_asset(url),
+                    |url| self.image_asset(url),
                 ))
             })
             .collect();
+        // A metadata-only update can reuse the geometry and minimap.
+        if cards.len() == self.canvas_nodes.len()
+            && cards
+                .iter()
+                .zip(self.canvas_nodes.iter())
+                .all(|(new, old)| Arc::ptr_eq(new, old))
+        {
+            self.refresh_overlay_data(cx);
+            return;
+        }
         self.canvas_scene = Arc::new(CanvasScene::new(nodes, &cards));
         self.canvas_nodes = Arc::new(cards);
         self.minimap_scene = MinimapScene::new(&self.canvas_scene);
@@ -657,9 +537,6 @@ impl AppView {
         self.refresh_overlay_data(cx);
     }
 
-    /// Rebuilds the rows the open overlay renders from. Called whenever the
-    /// derived board state changes and whenever an overlay opens, so the
-    /// render pass itself stays a read of already-built rows.
     pub(super) fn refresh_overlay_data(&mut self, cx: &mut Context<Self>) {
         self.board_rows_task.take();
         if let Overlay::Chat(node_id) = &self.overlay {
@@ -668,13 +545,7 @@ impl AppView {
                 .map(|node| node.chat.clone())
                 .unwrap_or_default();
             self.chat_rows = Arc::new(messages);
-            // The list indexes straight into these rows, so its item count may
-            // only ever change together with them.
-            if self.chat_list_state.item_count() == self.chat_rows.len() {
-                self.chat_list_state.remeasure();
-            } else {
-                self.chat_list_state.reset(self.chat_rows.len());
-            }
+            sync_list(&self.chat_list_state, self.chat_rows.len());
             return;
         }
         match self.overlay {
@@ -699,220 +570,10 @@ impl AppView {
             }
             Overlay::Gallery => {
                 self.gallery_rows = Arc::new(GalleryRow::rows_for(self));
-                // The list indexes straight into these rows, so its item count
-                // may only ever change together with them.
-                if self.gallery_list_state.item_count() == self.gallery_rows.len() {
-                    self.gallery_list_state.remeasure();
-                } else {
-                    self.gallery_list_state.reset(self.gallery_rows.len());
-                }
+                sync_list(&self.gallery_list_state, self.gallery_rows.len());
             }
             _ => {}
         }
-    }
-
-    pub(super) fn reset_image_metadata(&mut self) {
-        self.image_metadata_tasks.clear();
-        self.pending_image_jobs.clear();
-        self.image_assets.clear();
-        self.image_ratios.clear();
-    }
-
-    /// Resolves each image to the file the canvas should draw. Anything that
-    /// requires decoding — building a missing thumbnail, reading an aspect
-    /// ratio — is handed to the background executor and applied when it lands.
-    pub(super) fn refresh_image_metadata(&mut self, cx: &mut Context<Self>) {
-        let (Some(board_id), Some(board)) = (self.board_id.as_deref(), self.board.as_ref()) else {
-            self.reset_image_metadata();
-            return;
-        };
-        let repository = self.engine.repository();
-        let mut jobs = Vec::new();
-        // Borrow the board's URLs while reconciling instead of cloning every
-        // string into a temporary set on each repository update.
-        let mut seen: HashSet<&str> = HashSet::new();
-        for url in board.nodes.iter().flat_map(BoardNode::image_urls) {
-            if !seen.insert(url.as_str()) {
-                continue;
-            }
-            // Existing assets were already resolved by a background image job.
-            // Keeping them in place avoids rebuilding the PathBuf-heavy map and
-            // rechecking missing sprite files on every repository update.
-            if self.image_assets.contains_key(url) {
-                continue;
-            }
-            let Some(original) = repository.image_path(board_id, url) else {
-                continue;
-            };
-            // Existing sidecars resolve here so the first frame already draws
-            // them; the stats are cheap next to a blank pass that would make
-            // every sprite rasterize twice.
-            let thumbnail_path = repository.thumbnail_path(board_id, url);
-            let ready_thumbnail = thumbnail_path
-                .as_ref()
-                .filter(|path| path.exists())
-                .cloned();
-            let ready_sprite = repository
-                .sprite_thumbnail_path(board_id, url)
-                .filter(|path| path.exists());
-            if let Some(ratio) = board.image_sizes.get(url).and_then(|size| ratio_of(*size)) {
-                self.image_ratios.insert(url.clone(), ratio);
-            }
-            let read_size = !self.image_ratios.contains_key(url);
-            if (ready_thumbnail.is_none() || read_size) && !self.pending_image_jobs.contains(url) {
-                self.pending_image_jobs.insert(url.clone());
-                jobs.push(ImageJob {
-                    url: url.clone(),
-                    original: original.clone(),
-                    thumbnail: thumbnail_path,
-                    read_size,
-                });
-            }
-            // A missing thumbnail stays empty until the job builds it rather
-            // than falling back to a full decode of the original.
-            let thumbnail = ready_thumbnail.unwrap_or_default();
-            self.image_assets.insert(
-                url.clone(),
-                ImageAsset {
-                    sprite: ready_sprite.unwrap_or_else(|| thumbnail.clone()),
-                    thumbnail,
-                    original,
-                },
-            );
-        }
-        self.image_assets
-            .retain(|url, _| seen.contains(url.as_str()));
-        self.image_ratios
-            .retain(|url, _| seen.contains(url.as_str()));
-        self.pending_image_jobs
-            .retain(|url| seen.contains(url.as_str()));
-        drop(seen);
-        self.spawn_image_jobs(board_id.to_owned(), jobs, cx);
-    }
-
-    /// Decodes in batches so a board full of new images costs one layout pass
-    /// per batch rather than one per image, while still filling in progressively.
-    fn spawn_image_jobs(&mut self, board_id: String, jobs: Vec<ImageJob>, cx: &mut Context<Self>) {
-        const BATCH: usize = 64;
-        if jobs.is_empty() {
-            return;
-        }
-        self.image_metadata_tasks.retain(|task| !task.is_ready());
-        let task = cx.spawn(async move |weak, cx| {
-            let mut jobs = jobs.into_iter().peekable();
-            while jobs.peek().is_some() {
-                let batch: Vec<_> = jobs.by_ref().take(BATCH).collect();
-                let resolved = smol::unblock(move || resolve_image_jobs(batch)).await;
-                if weak
-                    .update(cx, |view, cx| {
-                        view.apply_image_metadata(&board_id, resolved, cx)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        self.image_metadata_tasks.push(task);
-    }
-
-    fn apply_image_metadata(
-        &mut self,
-        board_id: &str,
-        resolved: Vec<ResolvedImage>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.board_id.as_deref() != Some(board_id) {
-            return;
-        }
-        let mut assets_changed = false;
-        let mut layout_changed = false;
-        let mut learned_sizes = Vec::new();
-        for image in resolved {
-            self.pending_image_jobs.remove(&image.url);
-            let Some(asset) = self.image_assets.get_mut(&image.url) else {
-                // The URL was removed while its background job was running.
-                // Do not resurrect stale ratios or paths into the open board.
-                continue;
-            };
-            let thumbnail = image.thumbnail.unwrap_or_else(|| asset.original.clone());
-            if asset.thumbnail != thumbnail {
-                asset.thumbnail = thumbnail;
-                assets_changed = true;
-            }
-            let sprite = image.sprite.unwrap_or_else(|| asset.thumbnail.clone());
-            if asset.sprite != sprite {
-                asset.sprite = sprite;
-                assets_changed = true;
-            }
-            let Some(size) = image.size else { continue };
-            if let Some(ratio) = ratio_of(size)
-                && self.image_ratios.insert(image.url.clone(), ratio) != Some(ratio)
-            {
-                layout_changed = true;
-            }
-            learned_sizes.push((image.url, size));
-        }
-        if !learned_sizes.is_empty() {
-            // Older boards predate stored sizes; teach them once so the next
-            // open skips these header reads entirely.
-            self.engine
-                .repository()
-                .record_image_sizes(board_id, learned_sizes);
-        }
-        if layout_changed {
-            self.refresh_layout(cx);
-            cx.notify();
-        } else if assets_changed {
-            self.refresh_canvas_assets(cx);
-            cx.notify();
-        }
-    }
-
-    /// Rebuilds only cards whose resolved file paths changed. Thumbnail and
-    /// sprite arrivals do not affect card heights or tree placement, so a full
-    /// layout/minimap/connector pass here only multiplied startup work.
-    fn refresh_canvas_assets(&mut self, cx: &mut Context<Self>) {
-        let cards = self
-            .canvas_nodes
-            .iter()
-            .map(|card| {
-                if self.canvas_node_assets_are_current(card) {
-                    return Arc::clone(card);
-                }
-                Arc::new(CanvasNode::build(
-                    &card.node,
-                    card.prompt_lines.clone(),
-                    card.output_layout.clone(),
-                    card.expanded,
-                    |url| self.canvas_image_asset(url),
-                ))
-            })
-            .collect();
-        self.canvas_nodes = Arc::new(cards);
-        self.refresh_overlay_data(cx);
-    }
-
-    /// Whether a cached card still points at the files the app would resolve
-    /// today; a background thumbnail landing invalidates only the cards using it.
-    fn canvas_node_assets_are_current(&self, canvas_node: &CanvasNode) -> bool {
-        let unchanged = |url: &str, used: &CanvasImageAsset| {
-            self.image_assets.get(url).is_none_or(|current| {
-                current.thumbnail.as_path() == used.thumbnail.as_ref()
-                    && current.original.as_path() == used.original.as_ref()
-                    && current.sprite.as_path() == used.sprite.as_ref()
-            })
-        };
-        canvas_node
-            .displayed_images
-            .iter()
-            .all(|image| unchanged(&image.url, &image.asset))
-            && canvas_node
-                .node
-                .attachments
-                .iter()
-                .zip(&canvas_node.attachment_images)
-                .all(|(url, asset)| unchanged(url, asset))
     }
 
     pub(super) fn card_height(&self, node: &BoardNode) -> f32 {
@@ -924,31 +585,54 @@ impl AppView {
                 card_height(
                     node,
                     self.expanded_prompts.contains(&node.id),
-                    &self.image_ratios,
+                    &self.images.ratios,
                 )
             })
     }
 
     pub(super) fn board_id(&self) -> Result<&str> {
-        self.board_id.as_deref().context("No board is open")
+        self.board
+            .as_ref()
+            .map(|board| board.id.as_str())
+            .context("No board is open")
     }
 
     pub(super) fn ensure_board(&mut self) -> Result<String> {
-        if let Some(id) = &self.board_id {
-            return Ok(id.clone());
+        if let Some(board) = &self.board {
+            return Ok(board.id.clone());
         }
-        let board = self.engine.repository().create_board()?;
-        self.board_id = Some(board.id.clone());
-        self.board = self.engine.repository().board_snapshot(&board.id);
+        let repository = self.engine.repository();
+        let board = repository.create_board()?;
+        self.board = repository.board_snapshot(&board.id);
         Ok(board.id)
     }
 
     pub(super) fn open_board(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(board) = self.engine.repository().board_snapshot(&id) else {
+            self.refresh_overlay_data(cx);
+            return;
+        };
+        self.close_overlay(window, cx);
+        if self.board_id().ok() != Some(id.as_str()) {
+            self.switch_board(Some(board), window, cx);
+        }
+    }
+
+    /// The caller controls whether the board switcher stays open.
+    pub(super) fn switch_board(
+        &mut self,
+        board: Option<Arc<Board>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_render_caches(window, cx);
-        self.reset_image_metadata();
-        self.board_id = Some(id.clone());
-        self.board = self.engine.repository().board_snapshot(&id);
-        self.overlay = Overlay::None;
+        self.images = BoardImages::default();
+        self.board = board;
+        self.hovered_node = None;
+        self.hovered_toolbar_button = None;
+        self.toolbar_appeared_at = None;
+        self.toolbar_exit = None;
+        self.armed_board_delete = None;
         self.targets.clear();
         self.expanded_prompts.clear();
         self.drag = None;
@@ -960,11 +644,9 @@ impl AppView {
         self.zoom_settle_task.take();
         self.refresh_image_metadata(cx);
         self.refresh_layout(cx);
-        window.focus(&self.focus, cx);
         cx.notify();
     }
 
-    /// Returns whether either cache held anything to release.
     pub(super) fn clear_render_caches(
         &mut self,
         window: &mut Window,
@@ -979,7 +661,6 @@ impl AppView {
         images_released || sprites_released
     }
 
-    /// Enter submits whichever surface is open: a modal or the composer.
     pub(super) fn generate(&mut self, _: &Generate, window: &mut Window, cx: &mut Context<Self>) {
         match &self.overlay {
             Overlay::EditNode(_) => self.save_edited_prompt(window, cx),
@@ -1021,37 +702,6 @@ impl AppView {
             .nodes
             .get(*self.canvas_scene.by_id.get(id)?)
     }
-
-    pub(super) fn display_image_path(&self, url: &str, high_res: bool) -> PathBuf {
-        if let Some(asset) = self.image_assets.get(url) {
-            return if high_res {
-                asset.original.clone()
-            } else {
-                asset.thumbnail.clone()
-            };
-        }
-        self.board_id
-            .as_deref()
-            .and_then(|board_id| self.engine.repository().image_path(board_id, url))
-            .unwrap_or_default()
-    }
-
-    /// The tiny `s_` thumbnail, which serves every surface that shows an image
-    /// at 320 physical px or less: card sprites, the gallery, the switcher.
-    pub(super) fn sprite_image_path(&self, url: &str) -> PathBuf {
-        self.image_assets
-            .get(url)
-            .map(|asset| asset.sprite.clone())
-            .unwrap_or_else(|| self.display_image_path(url, false))
-    }
-
-    fn canvas_image_asset(&self, url: &str) -> CanvasImageAsset {
-        CanvasImageAsset {
-            original: Arc::from(self.display_image_path(url, true)),
-            thumbnail: Arc::from(self.display_image_path(url, false)),
-            sprite: Arc::from(self.sprite_image_path(url)),
-        }
-    }
 }
 
 impl Focusable for AppView {
@@ -1062,7 +712,6 @@ impl Focusable for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Every image and sprite load happens inside this render.
         bracket_frame(
             &self.image_cache,
             &self.sprite_cache,
@@ -1143,7 +792,6 @@ impl Render for AppView {
         if let Some(closed_at) = self.boards_closed_at {
             if closed_at.elapsed() < super::overlays::BOARDS_EXIT && !overlay_covers_canvas {
                 root = root.child(self.render_boards(window, true, cx));
-                // Keep frames coming until the fold finishes, then drop it.
                 window.request_animation_frame();
             } else {
                 self.boards_closed_at = None;
@@ -1156,14 +804,8 @@ impl Render for AppView {
             Overlay::Lightbox(lightbox) => root.child(self.render_lightbox(lightbox, window, cx)),
             Overlay::EditNode(edit) => root.child(self.render_edit_prompt(edit, window, cx)),
             Overlay::RenameBoard(_) => root.child(self.render_rename_board(window, cx)),
-            Overlay::NodeText(node_id) => {
-                let node_id = node_id.clone();
-                root.child(self.render_node_text(&node_id, cx))
-            }
-            Overlay::Chat(node_id) => {
-                let node_id = node_id.clone();
-                root.child(self.render_chat(&node_id, window, cx))
-            }
+            Overlay::NodeText(node_id) => root.child(self.render_node_text(node_id, cx)),
+            Overlay::Chat(node_id) => root.child(self.render_chat(node_id, window, cx)),
             Overlay::Settings => root.child(self.render_settings(window, cx)),
             Overlay::QuitConfirm => root.child(self.render_quit_confirm(cx)),
         };

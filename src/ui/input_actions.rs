@@ -1,6 +1,3 @@
-//! The editing commands bound to keys: cursor movement, selection, deletion,
-//! clipboard, and undo history.
-
 use super::input::{
     Copy, Cut, Delete, EditKind, InsertNewline, Motion, Move, Paste, Redo, Select, SelectAll,
     ShowCharacterPalette, TextInput, TextInputEvent, Undo,
@@ -13,9 +10,7 @@ use super::input_text::{
 use gpui::{ClipboardEntry, ClipboardItem, Context, Window, point, px};
 
 impl TextInput {
-    /// Where `motion` takes the cursor, and for vertical motions the column
-    /// to keep aiming for, so repeated up/down holds its place across short
-    /// lines.
+    /// Vertical motion preserves the preferred column across short lines.
     fn motion_target(&self, motion: Motion) -> (Caret, Option<f32>) {
         let text = &self.content;
         let cursor = self.cursor();
@@ -56,7 +51,6 @@ impl TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Stepping sideways out of a selection lands on its edge.
         let (target, preferred_x) = match motion {
             _ if self.selected.is_empty() => self.motion_target(motion),
             Motion::Left | Motion::WordLeft => (Caret::at(self.selected.start), None),
@@ -78,7 +72,6 @@ impl TextInput {
         self.preferred_x = preferred_x;
     }
 
-    /// Rings the bell when there is nothing in that direction to delete.
     pub(super) fn delete(
         &mut self,
         &Delete(motion): &Delete,

@@ -1,22 +1,21 @@
-//! Turns a card into flat, world-space drawing primitives shared by the direct
-//! painter and the SVG sprite encoder.
+//! World-space drawing primitives and hit areas for a card.
 
 use super::card::{
-    ATTACHED_TEXT_HEIGHT, ATTACHMENT_ROW_HEIGHT, COLLAPSED_PROMPT_LINES, CanvasImageAsset,
-    CanvasNode, EXPANDED_PROMPT_LINES, MEDIA_GAP, MEDIA_INSET, MEDIA_RADIUS, MEDIA_WIDTH,
-    OutputLayout, PROMPT_LINE_HEIGHT, SHOW_MORE_HEIGHT, TILE_GAP, attached_text_height,
-    card_height_from_metadata, filmstrip_cell_x, status_area_height, wrap_prompt,
+    CanvasImageAsset, CanvasNode, MEDIA_GAP, MEDIA_INSET, MEDIA_RADIUS, MEDIA_WIDTH, OutputLayout,
+    PROMPT_LINE_HEIGHT, SHOW_MORE_HEIGHT, TILE_GAP, wrap_prompt,
 };
-
-/// Corner radius of the smaller tiles in grids and the filmstrip.
-const TILE_RADIUS: f32 = 8.;
+use super::card_layout::{ATTACHED_TEXT_HEIGHT, CardLayout, attached_text_height};
+use super::format::{attached_text_excerpt, done_footer, format_date, status_message};
 use super::theme;
 use crate::layout::CARD_WIDTH;
 use crate::model::NodeStatus;
 use gpui::{SharedString, TextAlign};
 
-/// Below this many logical px, text is an illegible smear. Neither the direct
-/// painter nor a sprite spends shaping work on it.
+/// Corner radius of the smaller tiles in grids and the filmstrip.
+const TILE_RADIUS: f32 = 8.;
+const PROMPT_TOP: f32 = 13.;
+
+/// Minimum logical font size in pixels for direct and SVG text rendering.
 pub const MIN_LEGIBLE_FONT_SIZE: f32 = 3.;
 
 #[derive(Clone, Copy)]
@@ -36,6 +35,19 @@ impl CardRect {
             height,
         }
     }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        (self.x..=self.x + self.width).contains(&x) && (self.y..=self.y + self.height).contains(&y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardTarget {
+    TogglePrompt,
+    Attachment(usize),
+    Output(usize),
+    Retry,
+    NodeText,
 }
 
 #[derive(Clone, Copy)]
@@ -54,9 +66,7 @@ pub enum CardColor {
 }
 
 impl CardColor {
-    /// The sRGB value and the alpha this colour is drawn at. Both renderers
-    /// go through here, so a palette change reaches the painted card and its
-    /// SVG sprite together.
+    /// Shared sRGB colour and opacity for both renderers.
     const fn parts(self) -> (u32, f32) {
         match self {
             Self::Transparent => (0x000000, 0.),
@@ -78,8 +88,7 @@ impl CardColor {
         gpui::Hsla::from(gpui::rgb(color)).opacity(opacity)
     }
 
-    /// The sRGB value and fill opacity for the SVG sprite encoder, which needs
-    /// them as separate attributes.
+    /// Separate fill and opacity values for SVG attributes.
     pub fn svg(self) -> (u32, f32) {
         self.parts()
     }
@@ -111,8 +120,7 @@ pub enum CardPrimitive {
         bounds: CardRect,
         fit: CardImageFit,
         radius: f32,
-        /// Draw an unrecognizable, heavily blurred version so an in-progress
-        /// generation never spoils its final image.
+        /// Blur intermediate generation attempts.
         blurred: bool,
     },
 }
@@ -121,13 +129,38 @@ pub enum CardPrimitive {
 pub struct CardScene {
     pub height: f32,
     pub primitives: Vec<CardPrimitive>,
-    /// Cached scene facts used by every paint. Scanning all primitives per
-    /// visible node was measurable during camera movement.
+    /// Card-local hit areas in click priority order. A button can overlap the footer.
+    pub(super) targets: Vec<(CardRect, CardTarget)>,
+    /// Precomputed to avoid scanning primitives on each frame.
     pub has_blurred_images: bool,
     pub max_high_resolution_dimension: f32,
 }
 
 impl CardScene {
+    pub fn target_at(&self, x: f32, y: f32) -> Option<CardTarget> {
+        self.targets
+            .iter()
+            .find_map(|(bounds, target)| bounds.contains(x, y).then_some(*target))
+    }
+
+    fn retry_button(&mut self, bounds: CardRect, target: CardRect) {
+        self.quad(
+            bounds,
+            7.,
+            CardColor::Transparent,
+            Some((1., CardColor::Line)),
+        );
+        self.text(
+            "Retry",
+            bounds,
+            10.5,
+            bounds.height,
+            CardColor::Dim,
+            TextAlign::Center,
+        );
+        self.targets.push((target, CardTarget::Retry));
+    }
+
     pub(super) fn quad(
         &mut self,
         bounds: CardRect,
@@ -186,8 +219,7 @@ impl CardScene {
     }
 }
 
-/// Wraps `text` to `width` graphemes and keeps the first `max_lines`, ending
-/// in an ellipsis when something was cut. The full text opens on click.
+/// Wrap at grapheme boundaries and mark truncated text with an ellipsis.
 fn clamp_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> {
     let mut lines = wrap_prompt(text, width);
     if lines.len() > max_lines {
@@ -202,17 +234,16 @@ fn clamp_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> {
 pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
     let node = &canvas_node.node;
     let expanded = canvas_node.expanded;
+    let layout = CardLayout::new(
+        node,
+        expanded,
+        canvas_node.prompt_lines.len(),
+        canvas_node.output_layout.height(),
+    );
     let mut scene = CardScene {
-        height: card_height_from_metadata(
-            node,
-            expanded,
-            canvas_node.prompt_lines.len(),
-            canvas_node.output_layout.height(),
-        ),
+        height: layout.height(),
         ..Default::default()
     };
-    // While the generation runs, any displayed image is an intermediate
-    // attempt; blur it so the card marks progress without spoiling the result.
     let running = node.status == NodeStatus::Running;
     let blur_outputs = running && node.images.is_empty();
     let border = if running {
@@ -227,32 +258,28 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
         Some((1., border)),
     );
 
-    let prompt_clamped = canvas_node.prompt_lines.len() > COLLAPSED_PROMPT_LINES;
-    let visible_prompt_lines = if expanded {
-        &canvas_node.prompt_lines[..canvas_node.prompt_lines.len().min(EXPANDED_PROMPT_LINES)]
-    } else {
-        &canvas_node.collapsed_prompt_lines
-    };
-    let visible_line_count = visible_prompt_lines.len().max(1);
-    let prompt_block_height = 24.
-        + visible_line_count as f32 * PROMPT_LINE_HEIGHT
-        + if prompt_clamped { SHOW_MORE_HEIGHT } else { 0. };
-    // The opening paragraph reads as the card's title; the rest is dimmer.
+    let visible_prompt_lines = &canvas_node.prompt_lines[..layout.visible_lines];
+    // The first paragraph is the card title.
     let title_lines = visible_prompt_lines
         .iter()
         .position(|line| line.trim().is_empty())
         .unwrap_or(visible_prompt_lines.len());
     for (index, line) in visible_prompt_lines.iter().enumerate() {
-        let color = if index < title_lines || title_lines == visible_prompt_lines.len() {
+        let color = if index < title_lines {
             CardColor::Ink
         } else {
             CardColor::Dim
         };
+        let line = if !expanded && layout.can_expand && index + 1 == layout.visible_lines {
+            SharedString::from(format!("{line}…"))
+        } else {
+            line.clone()
+        };
         scene.text(
-            line.clone(),
+            line,
             CardRect::new(
                 14.,
-                13. + index as f32 * PROMPT_LINE_HEIGHT,
+                PROMPT_TOP + index as f32 * PROMPT_LINE_HEIGHT,
                 CARD_WIDTH - 28.,
                 PROMPT_LINE_HEIGHT,
             ),
@@ -262,15 +289,15 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             TextAlign::Left,
         );
     }
-    if prompt_clamped {
+    if layout.can_expand {
+        let y = PROMPT_TOP + layout.visible_lines as f32 * PROMPT_LINE_HEIGHT;
+        scene.targets.push((
+            CardRect::new(0., y, CARD_WIDTH, layout.prompt_height - y),
+            CardTarget::TogglePrompt,
+        ));
         scene.text(
             if expanded { "Show less" } else { "Show more" },
-            CardRect::new(
-                14.,
-                13. + visible_line_count as f32 * PROMPT_LINE_HEIGHT,
-                CARD_WIDTH - 28.,
-                SHOW_MORE_HEIGHT,
-            ),
+            CardRect::new(14., y, CARD_WIDTH - 28., SHOW_MORE_HEIGHT),
             10.5,
             SHOW_MORE_HEIGHT,
             CardColor::Accent,
@@ -278,21 +305,22 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
         );
     }
 
-    let mut cursor_y = prompt_block_height;
-    if !canvas_node.attachment_images.is_empty() {
-        for (index, asset) in canvas_node.attachment_images.iter().enumerate() {
-            scene.image(
-                asset.clone(),
-                CardRect::new(14. + index as f32 * 42., cursor_y + 8., 36., 36.),
-                CardImageFit::Cover,
-                6.,
-                false,
-            );
-        }
-        cursor_y += ATTACHMENT_ROW_HEIGHT;
+    // Reduce spacing to fit up to eight attachments.
+    let attachment_step = ((CARD_WIDTH - 28. - 36.)
+        / canvas_node.attachment_images.len().saturating_sub(1).max(1) as f32)
+        .min(42.);
+    for (index, asset) in canvas_node.attachment_images.iter().enumerate() {
+        let bounds = CardRect::new(
+            14. + index as f32 * attachment_step,
+            layout.prompt_height + 8.,
+            36.,
+            36.,
+        );
+        scene.image(asset.clone(), bounds, CardImageFit::Cover, 6., false);
+        scene.targets.push((bounds, CardTarget::Attachment(index)));
     }
 
-    // Status at a glance: a coloured dot and what the card holds.
+    let metadata_top = layout.metadata_top;
     let image_count = node.images.len();
     let (dot, status) = match node.status {
         NodeStatus::Running => (CardColor::Accent, "Generating".to_owned()),
@@ -301,11 +329,11 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
         NodeStatus::Error => (CardColor::Danger, "Failed".to_owned()),
         NodeStatus::Stopped => (CardColor::Faint, "Stopped".to_owned()),
     };
-    scene.quad(CardRect::new(15., cursor_y + 6., 6., 6.), 3., dot, None);
+    scene.quad(CardRect::new(15., metadata_top + 6., 6., 6.), 3., dot, None);
     let status_width = status.chars().count() as f32 * 6. + 4.;
     scene.text(
         status,
-        CardRect::new(27., cursor_y, status_width, 18.),
+        CardRect::new(27., metadata_top, status_width, 18.),
         10.5,
         18.,
         CardColor::Dim,
@@ -313,7 +341,7 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
     );
     if node.aspect != "auto" {
         let pill_width = (node.aspect.len() as f32 * 6.2 + 8.).max(28.);
-        let pill = CardRect::new(27. + status_width + 6., cursor_y + 1., pill_width, 16.);
+        let pill = CardRect::new(27. + status_width + 6., metadata_top + 1., pill_width, 16.);
         scene.quad(
             pill,
             8.,
@@ -330,30 +358,28 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
         );
     }
     scene.text(
-        canvas_node.date.clone(),
-        CardRect::new(140., cursor_y, CARD_WIDTH - 154., 18.),
+        format_date(node.created_at),
+        CardRect::new(140., metadata_top, CARD_WIDTH - 154., 18.),
         10.5,
         18.,
         CardColor::Faint,
         TextAlign::Right,
     );
-    cursor_y += 26.;
-    // Inset media needs no divider; a card without outputs keeps one above
-    // its status.
+
     if matches!(canvas_node.output_layout, OutputLayout::None) {
         scene.quad(
-            CardRect::new(0., cursor_y, CARD_WIDTH, MEDIA_GAP),
+            CardRect::new(0., layout.media_top - MEDIA_GAP, CARD_WIDTH, MEDIA_GAP),
             0.,
             CardColor::Line,
             None,
         );
     }
-    cursor_y += MEDIA_GAP;
+    let media_top = layout.media_top;
 
     match &canvas_node.output_layout {
         OutputLayout::None => {}
         OutputLayout::Tiles { height, cells } => {
-            let media = CardRect::new(MEDIA_INSET, cursor_y, MEDIA_WIDTH, *height);
+            let media = CardRect::new(MEDIA_INSET, media_top, MEDIA_WIDTH, *height);
             if cells.is_empty() {
                 scene.quad(media, MEDIA_RADIUS, CardColor::Hover, None);
                 scene.text(
@@ -369,12 +395,13 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
                 let Some(image) = canvas_node.displayed_images.get(cell.index) else {
                     continue;
                 };
-                let bounds = CardRect::new(cell.x, cursor_y + cell.y, cell.width, cell.height);
+                let bounds = CardRect::new(cell.x, media_top + cell.y, cell.width, cell.height);
                 let radius = if cells.len() == 1 {
                     MEDIA_RADIUS
                 } else {
                     TILE_RADIUS
                 };
+                scene.targets.push((bounds, CardTarget::Output(cell.index)));
                 scene.quad(bounds, radius, CardColor::Hover, None);
                 scene.image(
                     image.asset.clone(),
@@ -387,7 +414,7 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             if node.images.is_empty() && !canvas_node.displayed_images.is_empty() {
                 let badge = CardRect::new(
                     MEDIA_INSET + MEDIA_WIDTH - 76.,
-                    cursor_y + *height - 27.,
+                    media_top + *height - 27.,
                     68.,
                     19.,
                 );
@@ -401,17 +428,25 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
                     TextAlign::Center,
                 );
             }
-            cursor_y += *height;
         }
         OutputLayout::Filmstrip {
-            height,
             hero_height,
             compact_count,
             hidden_count,
             strip_cell_width,
+            ..
         } => {
             if let Some(hero) = canvas_node.displayed_images.first() {
-                let hero_bounds = CardRect::new(MEDIA_INSET, cursor_y, MEDIA_WIDTH, *hero_height);
+                let hero_bounds = CardRect::new(MEDIA_INSET, media_top, MEDIA_WIDTH, *hero_height);
+                // The hero's click target includes both side margins.
+                scene.targets.push((
+                    CardRect {
+                        x: 0.,
+                        width: CARD_WIDTH,
+                        ..hero_bounds
+                    },
+                    CardTarget::Output(0),
+                ));
                 scene.quad(hero_bounds, MEDIA_RADIUS, CardColor::Hover, None);
                 scene.image(
                     hero.asset.clone(),
@@ -423,7 +458,7 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             }
             let badge = CardRect::new(
                 MEDIA_INSET + MEDIA_WIDTH - 57.,
-                cursor_y + *hero_height - 25.,
+                media_top + *hero_height - 25.,
                 49.,
                 19.,
             );
@@ -436,17 +471,20 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
                 CardColor::Ink,
                 TextAlign::Center,
             );
-            let strip_y = cursor_y + *hero_height + TILE_GAP;
+            let strip_y = media_top + *hero_height + TILE_GAP;
             for compact_index in 0..*compact_count {
                 let Some(image) = canvas_node.displayed_images.get(compact_index + 1) else {
                     continue;
                 };
                 let bounds = CardRect::new(
-                    filmstrip_cell_x(compact_index, *strip_cell_width),
+                    MEDIA_INSET + compact_index as f32 * (*strip_cell_width + TILE_GAP),
                     strip_y,
                     *strip_cell_width,
                     *strip_cell_width,
                 );
+                scene
+                    .targets
+                    .push((bounds, CardTarget::Output(compact_index + 1)));
                 scene.quad(bounds, TILE_RADIUS, CardColor::Hover, None);
                 scene.image(
                     image.asset.clone(),
@@ -473,16 +511,16 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
                     TextAlign::Center,
                 );
             }
-            cursor_y += *height;
         }
     }
 
-    let status_height = status_area_height(node);
+    let status_top = layout.status_top;
+    let status_height = layout.status_height;
     match node.status {
         NodeStatus::Running => {}
         NodeStatus::Done => scene.text(
-            canvas_node.done_footer.clone(),
-            CardRect::new(14., cursor_y, CARD_WIDTH - 28., status_height),
+            done_footer(node),
+            CardRect::new(14., status_top, CARD_WIDTH - 28., status_height),
             10.5,
             status_height,
             CardColor::Dim,
@@ -491,16 +529,15 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
         NodeStatus::Error if canvas_node.displayed_images.is_empty() => {
             scene.text(
                 "!",
-                CardRect::new(0., cursor_y + 17., CARD_WIDTH, 24.),
+                CardRect::new(0., status_top + 17., CARD_WIDTH, 24.),
                 18.,
                 24.,
                 CardColor::Danger,
                 TextAlign::Center,
             );
-            // Two centred lines fill the 32px message block; a single line
-            // sits in its middle.
-            let lines = clamp_lines(&canvas_node.status_message, 50, 2);
-            let first_y = cursor_y + 45. + (2 - lines.len().min(2)) as f32 * 8.;
+            // Centre one or two lines in the 32px message block.
+            let lines = clamp_lines(&status_message(node), 50, 2);
+            let first_y = status_top + 45. + (2 - lines.len().min(2)) as f32 * 8.;
             for (index, line) in lines.into_iter().enumerate() {
                 scene.text(
                     line,
@@ -514,8 +551,8 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             let text_offset = attached_text_height(node);
             if text_offset > 0. {
                 scene.text(
-                    canvas_node.attached_text.clone(),
-                    CardRect::new(18., cursor_y + 81., CARD_WIDTH - 36., 18.),
+                    attached_text_excerpt(node),
+                    CardRect::new(18., status_top + 81., CARD_WIDTH - 36., 18.),
                     10.5,
                     16.,
                     CardColor::Dim,
@@ -524,25 +561,19 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             }
             let retry = CardRect::new(
                 CARD_WIDTH / 2. - 29.,
-                cursor_y + 88. + text_offset,
+                status_top + 88. + text_offset,
                 58.,
                 26.,
             );
-            scene.quad(
-                retry,
-                7.,
-                CardColor::Transparent,
-                Some((1., CardColor::Line)),
-            );
-            scene.text("Retry", retry, 10.5, 26., CardColor::Dim, TextAlign::Center);
+            scene.retry_button(retry, retry);
         }
         NodeStatus::Error | NodeStatus::Stopped => {
             let message_height = status_height - attached_text_height(node);
             scene.text(
-                clamp_lines(&canvas_node.status_message, 44, 1)
+                clamp_lines(&status_message(node), 44, 1)
                     .pop()
                     .unwrap_or_default(),
-                CardRect::new(14., cursor_y, CARD_WIDTH - 90., message_height),
+                CardRect::new(14., status_top, CARD_WIDTH - 90., message_height),
                 10.8,
                 message_height,
                 if node.status == NodeStatus::Error {
@@ -554,10 +585,10 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             );
             if message_height < status_height {
                 scene.text(
-                    canvas_node.attached_text.clone(),
+                    attached_text_excerpt(node),
                     CardRect::new(
                         14.,
-                        cursor_y + message_height - 8.,
+                        status_top + message_height - 8.,
                         CARD_WIDTH - 28.,
                         ATTACHED_TEXT_HEIGHT - 2.,
                     ),
@@ -569,18 +600,21 @@ pub fn build_card_scene(canvas_node: &CanvasNode) -> CardScene {
             }
             let retry = CardRect::new(
                 CARD_WIDTH - 68.,
-                cursor_y + (message_height - 26.) * 0.5,
+                status_top + (message_height - 26.) * 0.5,
                 54.,
                 26.,
             );
-            scene.quad(
-                retry,
-                7.,
-                CardColor::Transparent,
-                Some((1., CardColor::Line)),
-            );
-            scene.text("Retry", retry, 10.5, 26., CardColor::Dim, TextAlign::Center);
+            // The compact retry target spans the full footer height.
+            let column = CardRect::new(retry.x, status_top, retry.width, status_height);
+            scene.retry_button(retry, column);
         }
+    }
+    let has_message = !node.text.is_empty() || node.error.as_ref().is_some_and(|s| !s.is_empty());
+    if node.status != NodeStatus::Running && has_message {
+        scene.targets.push((
+            CardRect::new(0., status_top, CARD_WIDTH, status_height),
+            CardTarget::NodeText,
+        ));
     }
     scene
 }

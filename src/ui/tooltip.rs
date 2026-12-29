@@ -1,6 +1,3 @@
-//! A minimal hover tooltip, used to explain the icon-sized controls that would
-//! otherwise only be discoverable by trial and error.
-
 use super::theme;
 use gpui::{AnyView, App, Context, FontWeight, Render, SharedString, Window, div, prelude::*, px};
 
@@ -39,14 +36,12 @@ impl Render for Tooltip {
     }
 }
 
-/// Builds a `.tooltip(…)` callback showing `text`.
 pub(super) fn tip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     tip_with_shortcut(text, None::<SharedString>)
 }
 
-/// Builds a `.tooltip(…)` callback showing `text` next to a keyboard shortcut.
 pub(super) fn tip_with_shortcut(
     text: impl Into<SharedString>,
     shortcut: Option<impl Into<SharedString>>,

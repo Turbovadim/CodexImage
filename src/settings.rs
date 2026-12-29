@@ -1,6 +1,4 @@
-//! App-scoped Codex settings. They live beside the boards instead of in
-//! `~/.codex/config.toml`, so what this app asks Codex for never changes what
-//! the CLI does everywhere else.
+//! App settings live beside the boards and leave the global Codex configuration untouched.
 
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -17,8 +15,7 @@ pub struct SettingsData {
     pub model: String,
     /// Passed as `-c model_reasoning_effort=…`. Empty keeps the CLI's value.
     pub reasoning_effort: String,
-    /// How many earlier images from a card's own chain are offered to Codex as
-    /// extra references, newest first. Zero passes only the image being edited.
+    /// Earlier reference images, newest first. Zero keeps only the image being edited.
     pub lineage_refs: usize,
 }
 
@@ -33,12 +30,10 @@ impl Default for SettingsData {
 }
 
 impl SettingsData {
-    /// Drops anything a hand-edited file could carry that the CLI would reject.
     fn sanitize(&mut self) {
         self.model = self.model.trim().to_owned();
         self.reasoning_effort = self.reasoning_effort.trim().to_lowercase();
-        // The CLI owns the list of efforts; only keep the value safe to splice
-        // into its `-c model_reasoning_effort="…"` override.
+        // The effort is interpolated into a quoted CLI override.
         if !self
             .reasoning_effort
             .bytes()
@@ -65,8 +60,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads `path`, falling back to defaults for a missing or unreadable file
-    /// so a bad settings file can never keep the app from opening.
+    /// Missing or unreadable settings fall back to defaults.
     pub fn load(path: PathBuf) -> Self {
         let mut data = std::fs::read(&path)
             .ok()
@@ -83,8 +77,7 @@ impl Settings {
         self.data.read().clone()
     }
 
-    /// Applies `change` and writes the file. The file is small and changes are
-    /// user-driven, so this saves inline rather than through a writer thread.
+    /// Save settings synchronously so callers see write errors immediately.
     pub fn update(&self, change: impl FnOnce(&mut SettingsData)) -> Result<()> {
         let snapshot = {
             let mut data = self.data.write();

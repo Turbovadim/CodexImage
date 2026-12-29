@@ -1,7 +1,5 @@
-//! The world-space model of a board card: how tall it is, where its outputs
-//! sit, and the primitives that draw it either directly or as an SVG sprite.
+//! World-space card data shared by direct painting and SVG sprites.
 
-use super::format::{attached_text_excerpt, done_footer, format_date, status_message};
 use crate::model::BoardNode;
 use gpui::{Image, ImageFormat, SharedString};
 use std::path::Path;
@@ -10,10 +8,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 
 pub use super::card_layout::{
-    ATTACHED_TEXT_HEIGHT, OutputLayout, attached_text_height, card_height,
-    card_height_from_metadata, displayed_urls, output_layout, status_area_height, wrap_prompt,
+    OutputLayout, card_height, displayed_urls, output_layout, wrap_prompt,
 };
-pub use super::card_scene::{CardImageFit, CardPrimitive, CardRect, CardScene, build_card_scene};
+pub use super::card_scene::{
+    CardImageFit, CardPrimitive, CardRect, CardScene, CardTarget, build_card_scene,
+};
 pub use super::card_svg::card_scene_svg;
 
 pub const PROMPT_LINE_HEIGHT: f32 = 18.;
@@ -30,25 +29,16 @@ pub const MEDIA_RADIUS: f32 = 12.;
 /// Space between tiles of a multi-image card.
 pub const TILE_GAP: f32 = 4.;
 
-/// Card-local x of a filmstrip thumbnail; shared by painting and hit testing.
-pub fn filmstrip_cell_x(compact_index: usize, strip_cell_width: f32) -> f32 {
-    MEDIA_INSET + compact_index as f32 * (strip_cell_width + TILE_GAP)
-}
-/// SVG widths of the far-out sprite tiers; GPUI rasterizes each at 2x. Tier
-/// `i` serves zoom levels up to `width / CARD_WIDTH` (0.125, 0.25, 0.5). Above
-/// the last tier cards rest as direct paint, since a sprite for a 340 px card
-/// at zoom 1 would cost several megabytes each. A moving gesture up there
-/// paints directly too, falling back to the scaled finest tier for a crowded
-/// view or a card whose images are still decoding.
+/// GPUI rasterizes each SVG at 2×. Above the last tier, cards paint directly.
 pub const CARD_SPRITE_WIDTHS: [f32; 3] = [42.5, 85., 170.];
 pub const FINEST_SPRITE_TIER: usize = CARD_SPRITE_WIDTHS.len() - 1;
 pub const NO_SPRITE_TIER: u8 = u8::MAX;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CanvasImageAsset {
     pub original: Arc<Path>,
     pub thumbnail: Arc<Path>,
-    /// The tiny `s_` thumbnail for small sprite tiers and far-out zoom.
+    /// The `s_` thumbnail used for sprites and small images.
     pub sprite: Arc<Path>,
 }
 
@@ -60,40 +50,31 @@ pub struct CanvasImage {
 pub struct CanvasNode {
     pub node: BoardNode,
     pub expanded: bool,
-    pub prompt_lines: Vec<SharedString>,
-    pub collapsed_prompt_lines: Vec<SharedString>,
+    pub prompt_lines: Arc<[SharedString]>,
     pub output_layout: OutputLayout,
     pub displayed_images: Vec<CanvasImage>,
     pub attachment_images: Vec<CanvasImageAsset>,
-    pub date: SharedString,
-    pub done_footer: SharedString,
-    pub status_message: SharedString,
-    pub attached_text: SharedString,
     pub scene: CardScene,
-    /// SVG sources are created only for tiers that actually become visible.
-    /// Eagerly encoding every tier for every node causes a large transient
-    /// allocator peak and fills GPUI's asset cache with unused images.
+    /// Encode only the tiers that become visible.
     sprite_images: [OnceLock<Arc<Image>>; CARD_SPRITE_WIDTHS.len()],
     pub last_ready_sprite_tier: AtomicU8,
 }
 
 impl CanvasNode {
-    /// Builds the stable world-space scene for one card. Raster sprite sources
-    /// are encoded lazily by [`Self::sprite_image`] for visible zoom tiers.
+    /// Builds a world-space scene. [`Self::sprite_image`] encodes each tier on demand.
     pub fn build(
         node: &BoardNode,
-        prompt_lines: Vec<SharedString>,
+        prompt_lines: Arc<[SharedString]>,
         output_layout: OutputLayout,
         expanded: bool,
         mut asset_for: impl FnMut(&str) -> CanvasImageAsset,
     ) -> Self {
         let prompt_lines = if prompt_lines.is_empty() {
-            vec![SharedString::default()]
+            Arc::from([SharedString::default()])
         } else {
             prompt_lines
         };
         let mut card = Self {
-            collapsed_prompt_lines: collapse_prompt_lines(&prompt_lines),
             displayed_images: displayed_urls(node)
                 .iter()
                 .map(|url| CanvasImage {
@@ -105,10 +86,6 @@ impl CanvasNode {
             prompt_lines,
             output_layout,
             expanded,
-            date: format_date(node.created_at).into(),
-            done_footer: done_footer(node).into(),
-            status_message: status_message(node).into(),
-            attached_text: attached_text_excerpt(node).into(),
             node: node.clone(),
             scene: CardScene::default(),
             sprite_images: std::array::from_fn(|_| OnceLock::new()),
@@ -143,28 +120,16 @@ impl CanvasNode {
     }
 }
 
-/// Truncates the prompt to the collapsed height, marking the cut with an
-/// ellipsis on the last visible line.
-fn collapse_prompt_lines(lines: &[SharedString]) -> Vec<SharedString> {
-    lines
-        .iter()
-        .take(COLLAPSED_PROMPT_LINES)
-        .enumerate()
-        .map(|(index, line)| {
-            if lines.len() > COLLAPSED_PROMPT_LINES && index + 1 == COLLAPSED_PROMPT_LINES {
-                SharedString::from(format!("{line}…"))
-            } else {
-                line.clone()
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CARD_SPRITE_WIDTHS, CanvasNode, OutputLayout};
+    use super::{
+        CARD_SPRITE_WIDTHS, CanvasImageAsset, CanvasNode, CardPrimitive, CardTarget, OutputLayout,
+        PROMPT_WRAP_COLUMNS, output_layout, wrap_prompt,
+    };
+    use crate::layout::CARD_WIDTH;
     use crate::model::{BoardNode, NodeStatus};
     use gpui::SharedString;
+    use std::path::Path;
     use std::sync::Arc;
 
     fn node() -> BoardNode {
@@ -197,7 +162,7 @@ mod tests {
     fn sprite_sources_are_created_only_for_requested_tiers() {
         let card = CanvasNode::build(
             &node(),
-            vec![SharedString::from("A quiet mountain lake")],
+            Arc::from([SharedString::from("A quiet mountain lake")]),
             OutputLayout::None,
             false,
             |_| unreachable!("test node has no image assets"),
@@ -215,5 +180,106 @@ mod tests {
             &image,
             &card.sprite_image(2).expect("cached sprite tier")
         ));
+    }
+
+    fn build(node: &BoardNode, expanded: bool) -> CanvasNode {
+        let lines = wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let layout = output_layout(node, &Default::default());
+        CanvasNode::build(node, lines, layout, expanded, |url| {
+            let path: Arc<Path> = Arc::from(Path::new(url));
+            CanvasImageAsset {
+                original: path.clone(),
+                thumbnail: path.clone(),
+                sprite: path,
+            }
+        })
+    }
+
+    #[test]
+    fn prompt_and_images_are_clickable_where_they_are_drawn() {
+        let mut node = node();
+        node.prompt = "# Title\n\n".to_owned() + &"More details\n".repeat(20);
+        node.attachments = vec!["a".into(), "b".into()];
+        for count in [1, 2, 3, 4, 5, 6, 9] {
+            node.images = (0..count).map(|i| format!("{i}.png")).collect();
+            for expanded in [false, true] {
+                let scene = build(&node, expanded).scene;
+                let hits = scene
+                    .primitives
+                    .iter()
+                    .filter_map(|primitive| {
+                        let bounds = match primitive {
+                            CardPrimitive::Image { bounds, .. } => bounds,
+                            CardPrimitive::Text { text, bounds, .. }
+                                if text.starts_with("Show ") =>
+                            {
+                                bounds
+                            }
+                            _ => return None,
+                        };
+                        scene.target_at(bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
+                    })
+                    .collect::<Vec<_>>();
+                let mut expected = vec![
+                    CardTarget::TogglePrompt,
+                    CardTarget::Attachment(0),
+                    CardTarget::Attachment(1),
+                ];
+                let visible = if count > 6 { 5 } else { count };
+                expected.extend((0..visible).map(CardTarget::Output));
+                assert_eq!(hits, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_row_of_references_fits_inside_the_card() {
+        let mut node = node();
+        node.attachments = (0..crate::model::MAX_ATTACHMENTS)
+            .map(|i| format!("{i}.png"))
+            .collect();
+        let scene = build(&node, false).scene;
+        let mut right = 0.;
+        let mut count = 0;
+        for (bounds, target) in scene.targets {
+            if let CardTarget::Attachment(_) = target {
+                assert!(bounds.x >= right);
+                right = bounds.x + bounds.width;
+                count += 1;
+            }
+        }
+        assert_eq!(count, crate::model::MAX_ATTACHMENTS);
+        assert!(right <= CARD_WIDTH - 14.);
+    }
+
+    #[test]
+    fn retry_takes_precedence_over_the_full_message() {
+        let mut node = node();
+        node.status = NodeStatus::Error;
+        node.error = Some("Generation failed".into());
+        node.text = "More details".into();
+        let scene = build(&node, false).scene;
+        assert_eq!(
+            scene.target_at(CARD_WIDTH / 2., scene.height - 30.),
+            Some(CardTarget::Retry)
+        );
+        assert_eq!(
+            scene.target_at(20., scene.height - 30.),
+            Some(CardTarget::NodeText)
+        );
+
+        node.images.push("previous.png".into());
+        let scene = build(&node, false).scene;
+        assert_eq!(
+            scene.target_at(CARD_WIDTH - 20., scene.height - 2.),
+            Some(CardTarget::Retry)
+        );
+        assert_eq!(
+            scene.target_at(20., scene.height - 2.),
+            Some(CardTarget::NodeText)
+        );
     }
 }

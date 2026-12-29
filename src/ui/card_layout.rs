@@ -1,5 +1,4 @@
-//! How much room a card needs: prompt wrapping, the arrangement of its
-//! outputs, and the resulting card height.
+//! Prompt wrapping, output layout, and card measurement.
 
 use super::card::{
     ATTACHMENT_ROW_HEIGHT, COLLAPSED_PROMPT_LINES, EXPANDED_PROMPT_LINES, MEDIA_GAP, MEDIA_INSET,
@@ -9,7 +8,8 @@ use crate::model::{BoardNode, NodeStatus};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
-const HEADER_FIXED_HEIGHT: f32 = 50.;
+const PROMPT_PADDING: f32 = 24.;
+const METADATA_ROW_HEIGHT: f32 = 26.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputCell {
@@ -46,49 +46,62 @@ impl OutputLayout {
 }
 
 pub fn card_height(node: &BoardNode, expanded: bool, ratios: &HashMap<String, f32>) -> f32 {
-    card_height_from_metadata(
+    CardLayout::new(
         node,
         expanded,
         wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS).len(),
         output_layout(node, ratios).height(),
     )
+    .height()
 }
 
-pub fn card_height_from_metadata(
-    node: &BoardNode,
-    expanded: bool,
-    total_prompt_lines: usize,
-    output_height: f32,
-) -> f32 {
-    let (prompt_lines, prompt_clamped) =
-        prompt_metrics_from_line_count(total_prompt_lines, expanded);
-    HEADER_FIXED_HEIGHT
-        + prompt_lines * PROMPT_LINE_HEIGHT
-        + if prompt_clamped { SHOW_MORE_HEIGHT } else { 0. }
-        + if node.attachments.is_empty() {
-            0.
+/// Vertical positions used both when measuring the board and drawing each card.
+pub(super) struct CardLayout {
+    pub visible_lines: usize,
+    pub can_expand: bool,
+    pub prompt_height: f32,
+    pub metadata_top: f32,
+    pub media_top: f32,
+    pub status_top: f32,
+    pub status_height: f32,
+}
+
+impl CardLayout {
+    pub fn new(node: &BoardNode, expanded: bool, total_lines: usize, output_height: f32) -> Self {
+        let line_limit = if expanded {
+            EXPANDED_PROMPT_LINES
         } else {
-            ATTACHMENT_ROW_HEIGHT
+            COLLAPSED_PROMPT_LINES
+        };
+        let visible_lines = total_lines.clamp(1, line_limit);
+        let can_expand = total_lines > COLLAPSED_PROMPT_LINES;
+        let prompt_height = PROMPT_PADDING
+            + visible_lines as f32 * PROMPT_LINE_HEIGHT
+            + if can_expand { SHOW_MORE_HEIGHT } else { 0. };
+        let metadata_top = prompt_height
+            + if node.attachments.is_empty() {
+                0.
+            } else {
+                ATTACHMENT_ROW_HEIGHT
+            };
+        let media_top = metadata_top + METADATA_ROW_HEIGHT + MEDIA_GAP;
+        Self {
+            visible_lines,
+            can_expand,
+            prompt_height,
+            metadata_top,
+            media_top,
+            status_top: media_top + output_height,
+            status_height: status_area_height(node),
         }
-        + MEDIA_GAP
-        + output_height
-        + status_area_height(node)
+    }
+
+    pub fn height(&self) -> f32 {
+        self.status_top + self.status_height
+    }
 }
 
-fn prompt_metrics_from_line_count(total_lines: usize, expanded: bool) -> (f32, bool) {
-    let line_limit = if expanded {
-        EXPANDED_PROMPT_LINES
-    } else {
-        COLLAPSED_PROMPT_LINES
-    };
-    (
-        total_lines.min(line_limit).max(1) as f32,
-        total_lines > COLLAPSED_PROMPT_LINES,
-    )
-}
-
-/// The prompt as a card shows it: markdown heading markers and emphasis
-/// characters removed, and runs of blank lines collapsed to one.
+/// Strip Markdown formatting and collapse consecutive blank lines for display.
 fn display_prompt(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut previous_blank = true;
@@ -188,8 +201,7 @@ pub fn displayed_urls(node: &BoardNode) -> &[String] {
 pub fn output_layout(node: &BoardNode, ratios: &HashMap<String, f32>) -> OutputLayout {
     let urls = displayed_urls(node);
     match urls.len() {
-        // The placeholder already takes the requested shape, so the card
-        // does not jump when the image lands.
+        // Reserve the requested aspect ratio to avoid a layout jump on completion.
         0 if node.status == NodeStatus::Running => OutputLayout::Tiles {
             height: image_height(
                 MEDIA_WIDTH,
@@ -214,8 +226,6 @@ pub fn output_layout(node: &BoardNode, ratios: &HashMap<String, f32>) -> OutputL
             }
         }
         2..=4 => {
-            // Three outputs lead with a full-width image rather than leaving
-            // the fourth cell of a grid empty.
             let rows: &[usize] = match urls.len() {
                 2 => &[2],
                 3 => &[1, 2],
@@ -271,8 +281,7 @@ pub fn output_layout(node: &BoardNode, ratios: &HashMap<String, f32>) -> OutputL
 
 pub const ATTACHED_TEXT_HEIGHT: f32 = 20.;
 
-/// The extra status-area room an error or stopped card needs to show the
-/// text the agent attached.
+/// Extra space for attached text on failed or stopped cards.
 pub fn attached_text_height(node: &BoardNode) -> f32 {
     if node.attached_text().is_some() {
         ATTACHED_TEXT_HEIGHT
@@ -316,8 +325,8 @@ fn image_height(width: f32, ratio: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        OutputLayout, PROMPT_WRAP_COLUMNS, card_height, output_layout,
-        prompt_metrics_from_line_count, status_area_height, wrap_prompt,
+        CardLayout, OutputLayout, PROMPT_WRAP_COLUMNS, card_height, output_layout,
+        status_area_height, wrap_prompt,
     };
     use crate::layout::CARD_WIDTH;
     use crate::model::{BoardNode, NodeStatus};
@@ -432,7 +441,6 @@ mod tests {
             wrap_prompt("# Ela — Character\n\n\n## 1. Identity\nEla, **16–17**", 40),
             vec!["Ela — Character", "", "1. Identity", "Ela, 16–17"]
         );
-        // A hash that is not a heading marker stays.
         assert_eq!(
             wrap_prompt("#FFFFFF backdrop", 40),
             vec!["#FFFFFF backdrop"]
@@ -454,10 +462,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let total_lines = wrap_prompt(&node.prompt, PROMPT_WRAP_COLUMNS).len();
-        let (collapsed_lines, clamped) = prompt_metrics_from_line_count(total_lines, false);
-        let (expanded_lines, expanded_clamped) = prompt_metrics_from_line_count(total_lines, true);
-        assert_eq!(collapsed_lines, 6.);
-        assert!(expanded_lines > collapsed_lines);
-        assert!(clamped && expanded_clamped);
+        let collapsed = CardLayout::new(&node, false, total_lines, 0.);
+        let expanded = CardLayout::new(&node, true, total_lines, 0.);
+        assert_eq!(collapsed.visible_lines, 6);
+        assert!(expanded.visible_lines > collapsed.visible_lines);
+        assert!(collapsed.can_expand && expanded.can_expand);
     }
 }

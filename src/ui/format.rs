@@ -1,5 +1,3 @@
-//! Human-readable text for boards, nodes, and timestamps.
-
 use crate::model::{Board, BoardNode, NodeStatus, StopReason};
 use crate::storage::now_ms;
 use gpui::ImageFormat;
@@ -35,8 +33,6 @@ pub fn done_footer(node: &BoardNode) -> String {
     footer
 }
 
-/// A one-line excerpt of the text the agent attached to an error or stopped
-/// card; empty when the card already shows that text elsewhere.
 pub fn attached_text_excerpt(node: &BoardNode) -> String {
     node.attached_text()
         .map(|text| single_line_excerpt(text, 90))

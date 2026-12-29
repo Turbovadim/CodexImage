@@ -1,12 +1,10 @@
-//! Geometry for shaped text: mapping between byte offsets and pixel positions,
-//! and the quads that highlight a selection.
+//! Maps UTF-8 byte offsets to positions in shaped text.
 
 use gpui::{Bounds, Hsla, PaintQuad, Pixels, Point, WrappedLine, fill, point, px, size};
 use std::ops::Range;
 use std::sync::Arc;
 
-/// A text offset, plus the row it sits on when it falls on a soft wrap: there
-/// the end of one row and the start of the next share an offset.
+/// At a soft wrap, one byte offset can refer to either adjacent row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Caret {
     pub(super) offset: usize,
@@ -113,8 +111,7 @@ impl TextLayout {
         point(position.x, line.y + position.y)
     }
 
-    /// The caret nearest `position`. Anything above the text resolves to its
-    /// start and anything below to its end.
+    /// Points outside the text clamp to the start or end.
     pub(super) fn caret_for_position(&self, position: Point<Pixels>) -> Caret {
         if self.content_len == 0 || self.lines.is_empty() || position.y < px(0.) {
             return Caret::at(0);

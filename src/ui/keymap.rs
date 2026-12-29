@@ -1,5 +1,3 @@
-//! Global actions, their key bindings, and the application menu.
-
 use super::input::{self, Delete, Motion, Move, Select};
 use crate::APP_NAME;
 #[cfg(target_os = "macos")]
@@ -51,7 +49,6 @@ fn input_key(keystrokes: &'static str, action: impl Action) -> KeyBinding {
     KeyBinding::new(keystrokes, action, Some("CodexImageInput"))
 }
 
-/// Binds each keystroke to move by its motion, and with shift to select by it.
 macro_rules! motion_keys {
     ($($keys:literal => $motion:ident),* $(,)?) => {
         [$(

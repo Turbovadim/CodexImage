@@ -1,9 +1,10 @@
 //! Run with `cargo test --release --lib perf_canvas -- --ignored --nocapture`.
 //! GPUI's test window measures CPU work through scene construction. All cards
 //! share one thumbnail to keep disk I/O, image decoding and GPU timing out.
-use super::{tests::test_engine, *};
+use super::*;
 use crate::layout::{COLUMN_STEP, ESTIMATED_CARD_HEIGHT, V_GAP};
-use crate::ui::app::ImageAsset;
+use crate::ui::card::CanvasImageAsset;
+use crate::ui::test_support::test_window;
 use gpui::TestAppContext;
 use std::hint::black_box;
 
@@ -25,12 +26,7 @@ fn measure(label: &str, count: u32, mut step: impl FnMut(u32)) {
 #[ignore = "manual CPU benchmark"]
 fn perf_canvas(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (directory, engine, receiver) = test_engine();
-    let handle = cx.add_window(move |window, cx| {
-        let mut view = AppView::new(engine, receiver, window, cx);
-        view.codex_models_task.take();
-        view
-    });
+    let (directory, handle) = test_window(cx);
     let picture = directory.path().join("test.png");
     image::RgbaImage::from_pixel(64, 64, image::Rgba([30, 60, 90, 255]))
         .save(&picture)
@@ -41,13 +37,14 @@ fn perf_canvas(cx: &mut TestAppContext) {
         handle
             .update(cx, |view, window, cx| {
                 eprintln!("{count} cards at {:?}", window.viewport_size());
-                view.open_board("board".into(), window, cx);
-                view.image_assets.insert(
+                view.close_overlay(window, cx);
+                view.switch_board(view.engine.repository().board_snapshot("board"), window, cx);
+                view.images.assets.insert(
                     "test.png".into(),
-                    ImageAsset {
-                        original: picture.clone(),
-                        thumbnail: picture.clone(),
-                        sprite: picture.clone(),
+                    CanvasImageAsset {
+                        original: Arc::from(picture.as_path()),
+                        thumbnail: Arc::from(picture.as_path()),
+                        sprite: Arc::from(picture.as_path()),
                     },
                 );
                 let board = Arc::make_mut(view.board.as_mut().unwrap());

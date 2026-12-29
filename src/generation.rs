@@ -32,7 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1_200);
-/// A new file is imported once two looks this far apart see the same size.
+/// A file must have the same size at two checks this far apart before import.
 const STABILITY_RECHECK: Duration = Duration::from_millis(300);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 #[cfg(unix)]
@@ -53,9 +53,7 @@ struct EngineInner {
     repository: Repository,
     settings: Settings,
     jobs: Mutex<HashMap<String, Arc<JobControl>>>,
-    /// Card conversations, keyed by node id like `jobs`, but separate so a
-    /// chat never counts against the board's generation limit or gets stopped
-    /// along with the generation it is about.
+    /// Chats have separate cancellation and do not count toward the generation limit.
     chats: Mutex<HashMap<String, Arc<JobControl>>>,
     submission_lock: Mutex<()>,
     codex: OnceLock<CodexInvocation>,
@@ -78,9 +76,7 @@ enum Termination {
 }
 
 impl Termination {
-    /// The reason recorded on the node, or `None` when the termination is not
-    /// user-visible as a stop (a timeout becomes an error, a replaced job is
-    /// finalized by the run that replaced it).
+    /// Timeouts become errors. A replacement owns its own final status.
     fn stop_reason(self) -> Option<StopReason> {
         match self {
             Self::User => Some(StopReason::User),
@@ -91,8 +87,7 @@ impl Termination {
     }
 }
 
-/// Whether a run must answer with the output manifest. Card conversations
-/// answer in prose, so forcing the schema on them would be nonsense.
+/// Generations return a manifest. Chats return prose.
 #[derive(Clone, Copy)]
 enum Manifest {
     Required,
@@ -159,14 +154,12 @@ impl GenerationEngine {
         self.inner.settings.clone()
     }
 
-    /// Resolving Codex runs a login shell, which would otherwise delay the
-    /// first generation. Call from a background thread at startup.
+    /// Resolve Codex on a background thread at startup to avoid login shell delays.
     pub fn resolve_codex(&self) {
         self.codex_invocation();
     }
 
-    /// The models the installed Codex CLI offers this account. Blocks on a
-    /// short-lived `codex app-server`, so call it from a background thread.
+    /// List account models via a blocking `codex app-server` request.
     pub fn list_models(&self) -> Result<Vec<CodexModel>> {
         models::list_models(self.codex_invocation())
     }
@@ -251,9 +244,7 @@ impl GenerationEngine {
         self.inner.chats.lock().contains_key(node_id)
     }
 
-    /// Sends one message in a card's conversation. The user's line is stored
-    /// before the worker starts, so the transcript shows it immediately and
-    /// survives a crash; Codex's reply lands on the node when the turn ends.
+    /// Save the user message before starting the worker and append the reply when it arrives.
     pub fn send_chat(&self, board_id: &str, node_id: &str, message: String) -> Result<()> {
         let message = message.trim().to_owned();
         if message.is_empty() {
@@ -327,8 +318,7 @@ impl GenerationEngine {
         }
     }
 
-    /// Runs one read-only Codex turn over the card's context and transcript,
-    /// returning the agent's prose answer.
+    /// Run a read-only chat turn using the card and its transcript.
     fn run_chat_turn(&self, control: &Arc<JobControl>) -> Result<Option<String>> {
         let board = self
             .inner
@@ -538,8 +528,7 @@ impl GenerationEngine {
             .filter_map(|url| self.inner.repository.image_path(&board.id, url))
             .filter(|path| path.exists())
             .collect();
-        // Only this run reads the prepared inputs. Keep them through finalize
-        // and release them on every return, including cancellation and errors.
+        // Keep prepared inputs alive through finalization, including early returns.
         let scratch = tempfile::Builder::new()
             .prefix("reingest-")
             .tempdir_in(&workspace)
@@ -626,8 +615,7 @@ impl GenerationEngine {
         let mut stdout_open = true;
         let mut log_dirty = false;
         let exit_status = loop {
-            // A file awaiting its second look is checked again promptly, so an
-            // image shows up right after Codex writes it.
+            // Recheck pending files before the next full polling interval.
             let poll_interval = if runtime.sizes.is_empty() {
                 POLL_INTERVAL
             } else {
@@ -646,9 +634,7 @@ impl GenerationEngine {
                     Err(mpsc::RecvTimeoutError::Disconnected) => stdout_open = false,
                 }
             } else if !wait.is_zero() {
-                // A process normally closes stdout as it exits. If it closes
-                // the pipe early, retain cancellation and timeout checks
-                // without spinning a CPU core.
+                // If stdout closes early, keep checking for cancellation without busy-waiting.
                 thread::sleep(wait.min(Duration::from_millis(80)));
             }
             while let Ok(line) = line_rx.try_recv() {
@@ -658,8 +644,7 @@ impl GenerationEngine {
                 self.handle_event(board, node, &mut runtime, &line);
             }
             if last_poll.elapsed() >= poll_interval {
-                // Keep logs externally observable without turning the 64 KiB
-                // buffer back into one write syscall per streamed JSON line.
+                // Keep streamed logs visible without flushing every line.
                 if log_dirty {
                     log.flush()?;
                     log_dirty = false;
@@ -823,8 +808,7 @@ impl GenerationEngine {
                 }
                 let canonical = path.canonicalize()?;
                 if !is_canonical_path_inside(&canonical_directory, &canonical) {
-                    // Settled as unusable; a lingering size would keep the
-                    // fast recheck running for the rest of the job.
+                    // A stale size would keep the fast poll active.
                     runtime.sizes.remove(&path);
                     runtime.seen.insert(path);
                     continue;
@@ -857,13 +841,10 @@ impl GenerationEngine {
         runtime: &mut Runtime,
     ) -> Result<()> {
         let termination = *control.termination.lock();
-        // A replaced job is finalized by the run that replaced it.
         if termination == Some(Termination::Replaced) {
             return Ok(());
         }
-        // Keep whatever text the agent produced so it stays visible even when
-        // the run failed, timed out, or was stopped: the manifest summary when
-        // the message parses, the raw message otherwise.
+        // Preserve the last message even when the generation stops or fails.
         if let Some(message) = runtime.last_agent_message.as_deref() {
             let text = match crate::manifest::parse(message) {
                 Ok(manifest) => manifest.summary,
@@ -1070,10 +1051,7 @@ impl GenerationEngine {
         })
     }
 
-    /// Builds a `codex exec` invocation that streams JSON events for `prompt`
-    /// from within `workspace`, in its own process group so the whole job tree
-    /// can be signalled at once. The model and reasoning effort come from the
-    /// app's own settings, so they never depend on the user's CLI config.
+    /// Run Codex with the app's model settings in a separate process group.
     fn codex_exec(
         &self,
         sandbox: Sandbox,
@@ -1085,7 +1063,7 @@ impl GenerationEngine {
         let mut command = self.codex_invocation().command();
         command
             .arg("exec")
-            // The app keeps its own history; avoid duplicate Codex session files.
+            // The app maintains its own history.
             .arg("--ephemeral")
             .arg("-s")
             .arg(sandbox.as_arg())
@@ -1156,16 +1134,13 @@ impl GenerationEngine {
     }
 }
 
-/// Chat progress is reported under its own activity key so a card's running
-/// status line never shows what a conversation about it is thinking.
+/// Keep chat progress separate from generation status on the same card.
 pub fn chat_activity_key(node_id: &str) -> String {
     format!("chat:{node_id}")
 }
 
-/// Binary that Codex shells out to for same-run conditioning. Windows cannot
-/// use the app binary: neither cmd nor PowerShell waits for a GUI-subsystem
-/// process, so conditioning has to run through the console companion, and
-/// same-run conditioning stays off when that companion is not installed.
+/// On Windows, shells may return before a GUI process exits. Require the
+/// console companion for synchronous conditioning.
 fn same_run_conditioner_executable() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     #[cfg(target_os = "linux")]
@@ -1177,9 +1152,8 @@ fn same_run_conditioner_executable() -> Option<PathBuf> {
     companion.is_file().then_some(companion)
 }
 
-/// Linux reports `/proc/self/exe` as `<path> (deleted)` once the running binary
-/// is replaced on disk (a rebuild or package upgrade). Codex runs the
-/// conditioner by path, so point it at the replacement installed there.
+/// Linux appends ` (deleted)` to `/proc/self/exe` after an upgrade.
+/// Use the replacement binary for subsequent conditioning runs.
 #[cfg(target_os = "linux")]
 fn live_executable_path(executable: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;

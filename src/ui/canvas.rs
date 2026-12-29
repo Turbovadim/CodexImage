@@ -1,5 +1,4 @@
-//! Painting the infinite canvas: the dot grid, the dashed parent connectors,
-//! and each visible card (as a cached sprite when one is ready).
+//! Canvas painting for the grid, connectors, cards, and toolbars.
 
 use super::card::{
     CARD_SPRITE_WIDTHS, CanvasNode, CardImageFit, CardPrimitive, CardRect, CardScene,
@@ -22,22 +21,17 @@ use std::sync::{Arc, OnceLock};
 
 const GRID_GAP: f32 = 28.;
 const GRID_DOT_SIZE: f32 = 1.4;
-/// Eight cells keep the 2x tile texture under the atlas page size, so it
-/// shares a page instead of pinning a dedicated 13 MB texture as a 32-cell
-/// tile did. A viewport then needs a few dozen tile quads, which is nothing.
+/// Eight cells keep a 2× tile small enough to share a texture atlas page.
 const GRID_TILE_CELLS: usize = 8;
 const GRID_TILE_SIZE: f32 = GRID_GAP * GRID_TILE_CELLS as f32;
 const GRID_TEXTURE_SCALE: u32 = 2;
 const GRID_ANTIALIAS_SAMPLES: u32 = 8;
 const GRID_COLOR_BGRA: [u8; 3] = [0x2d, 0x22, 0x1e];
-/// The closest two dots are ever allowed to sit on screen. Zooming out past
-/// this doubles the world-space spacing instead of shrinking the dots into an
-/// illegible haze, which also keeps the tile count bounded.
+/// Below this screen spacing, double the world-space grid interval.
 const GRID_MIN_SCREEN_GAP: f32 = 22.;
 const GRID_MAX_DENSITY_STEP: f32 = 1_024.;
 pub const VIEWPORT_CULL_MARGIN: f32 = 96.;
-/// Smooth a large first frame over a few bounded frames instead of encoding
-/// every newly visible SVG source in one application-thread burst.
+/// Limit SVG encoding work on the UI thread when many cards enter the viewport.
 pub const MAX_SPRITE_SOURCE_BUILDS_PER_FRAME: usize = 24;
 const CONNECTOR_STROKE_WIDTH: f32 = 1.6;
 const CONNECTOR_DASH_LENGTH: f32 = 7.;
@@ -58,8 +52,7 @@ pub struct CanvasNodeFrame {
     pub screen_y: f32,
     pub height: f32,
     pub targeted: bool,
-    /// Pre-rendered "Generating · 12s · …" line, built once per frame so the
-    /// paint pass never formats strings or clones the activity map.
+    /// Running status formatted once per frame.
     pub status_line: Option<SharedString>,
 }
 
@@ -69,7 +62,7 @@ pub struct CanvasConnector {
     pub from_y: f32,
     pub to_x: f32,
     pub to_y: f32,
-    /// Links a combined image's extra parent; drawn in the accent colour.
+    /// Accent connector to an additional parent of a combined image.
     pub merged: bool,
 }
 
@@ -101,9 +94,7 @@ struct DotGridMetrics {
     origin_y: f32,
 }
 
-/// How many world-space cells the tile texture stands in for. The texture is
-/// periodic, so stretching it by a power of two draws a coarser grid with the
-/// same dot size instead of more, smaller tiles.
+/// Stretch the periodic texture by powers of two to preserve grid alignment.
 fn dot_grid_density(zoom: f32) -> f32 {
     let mut density = 1.;
     while GRID_GAP * density * zoom < GRID_MIN_SCREEN_GAP && density < GRID_MAX_DENSITY_STEP {
@@ -199,7 +190,6 @@ pub fn paint_dot_grid(
     let image = dot_grid_image();
     let metrics = dot_grid_metrics(camera_x, camera_y, zoom);
     let tile_size = px(metrics.tile_size);
-    // paint_image clips each tile to `bounds`, so the loop needs no content mask.
     let mut y = bounds.top() + px(metrics.origin_y);
     while y < bounds.bottom() {
         let mut x = bounds.left() + px(metrics.origin_x);
@@ -276,9 +266,7 @@ impl ConnectorStyle {
     }
 }
 
-/// Transforms, culls, and dashes every visible parent-to-child connector.
-/// Connectors are axis-aligned, so each dash is a plain quad: no tessellation
-/// and no separate path render pass.
+/// Axis-aligned connectors can use quads for dashes without path tessellation.
 pub fn paint_connectors(
     edges: impl Iterator<Item = CanvasConnector>,
     camera_x: f32,
@@ -312,9 +300,7 @@ pub fn paint_connectors(
     }
 }
 
-/// Emits the on-screen dashes of the elbow connector `from` -> `to`. The dash
-/// pattern runs continuously along the whole polyline, so it stays anchored to
-/// the connector while only the visible part is walked.
+/// Anchor the dash phase at the first endpoint, even across clipped segments and bends.
 fn trace_connector_dashes(
     from: Point<Pixels>,
     to: Point<Pixels>,
@@ -349,7 +335,6 @@ fn trace_connector_dashes(
             continue;
         }
         let direction = (end - start).signum();
-        // The stretch of the segment, as distance from `start`, that is on screen.
         let (enter, exit) = if direction > 0. {
             (-start, moving_limit - start)
         } else {
@@ -419,9 +404,6 @@ fn paint_canvas_text(
     window: &mut Window,
     cx: &mut App,
 ) {
-    // Skipping illegible text spares the shaping pass, which dominates a full
-    // direct redraw of a large board at far-out zoom (hundreds of cards,
-    // thousands of runs per frame).
     let screen_font_size = style.font_size * style.zoom;
     if text.is_empty()
         || screen_font_size < MIN_LEGIBLE_FONT_SIZE
@@ -435,10 +417,7 @@ fn paint_canvas_text(
         font: gpui::font(theme::CARD_FONT_FAMILY),
         ..Default::default()
     };
-    // Shaped once in world space: the layout is the same at every zoom, so
-    // GPUI's line cache keeps hitting through a zoom gesture and each glyph
-    // only moves to its scaled position. Text then tracks its card exactly
-    // instead of jumping between the widths of discrete font sizes.
+    // Shape at a fixed world-space size so zooming preserves glyph positions and cache keys.
     let line = window
         .text_system()
         .shape_line(text, px(style.font_size), &[run], None);
@@ -479,13 +458,13 @@ fn paint_canvas_image(
     let resource = Resource::Path(path.clone());
     let data = if style.blurred {
         let Some(data) =
-            image_cache.update(cx, |cache, cx| cache.load_blurred(&resource, window, cx))
+            image_cache.update_for_draw(cx, |cache, cx| cache.load_blurred(&resource, window, cx))
         else {
             return;
         };
         data
     } else {
-        let Some(Ok(data)) = image_cache.update(cx, |cache, cx| {
+        let Some(Ok(data)) = image_cache.update_for_draw(cx, |cache, cx| {
             if style.decode_missing {
                 cache.load(&resource, style.decode_cap, window, cx)
             } else {
@@ -500,7 +479,6 @@ fn paint_canvas_image(
         return;
     }
     let image_bounds = style.fit.get_bounds(bounds, data.size(0));
-    // paint_image clips to bounds ∩ image_bounds itself, so no content mask is needed.
     let _ = window.paint_image(
         bounds,
         image_bounds,
@@ -511,13 +489,12 @@ fn paint_canvas_image(
     );
 }
 
-/// How the current frame relates to the zoom gesture, decided once per frame.
+/// Zoom state shared by all cards in a frame.
 #[derive(Clone, Copy)]
 pub struct ZoomPhase {
     /// Zoom has held still long enough to rasterize sprites for its tier.
     pub settled: bool,
-    /// Keep painting card text while the gesture moves. Shaping text for a
-    /// handful of cards is cheap; only a crowded overview skips it.
+    /// Keep text visible during zoom unless the viewport is crowded.
     pub gesture_text: bool,
 }
 
@@ -533,13 +510,10 @@ impl ZoomPhase {
 /// Above this many visible cards, text is dropped while a zoom gesture moves.
 const MAX_TEXT_CARDS_DURING_GESTURE: usize = 48;
 
-/// Which primitives a direct paint of the scene draws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SceneLayers {
     All,
-    /// Everything, but only the images already decoded: the card's sprite is
-    /// rasterizing and replaces this paint, so a decode started now would be
-    /// thrown away, after loading the same thumbnails the sprite reads itself.
+    /// Use decoded images only while the sprite loads to avoid duplicate decoding.
     AwaitingSprite,
     /// A crowded overview mid-gesture: prioritize image continuity.
     NoText,
@@ -547,9 +521,7 @@ enum SceneLayers {
     ImagesOnly,
 }
 
-/// The best sprite already rasterized for this card: the target tier when it
-/// has been visited before, otherwise whatever tier was painted last. Never
-/// starts new raster work, so it is safe to call every frame of a gesture.
+/// Prefer the target tier, then the last painted tier. Never start a raster job.
 fn ready_sprite(
     canvas_node: &CanvasNode,
     tiers: [usize; 2],
@@ -559,7 +531,7 @@ fn ready_sprite(
     tiers.into_iter().find_map(|tier| {
         canvas_node
             .ready_sprite_image(tier)
-            .and_then(|image| sprite_cache.update(cx, |cache, _| cache.ready(image)))
+            .and_then(|image| sprite_cache.update_for_draw(cx, |cache, _| cache.ready(image)))
     })
 }
 
@@ -581,15 +553,10 @@ pub fn paint_canvas_node(
         CARD_WIDTH * zoom,
         frame.height,
     );
-    // resvg implements large feGaussianBlur filters with quantized box-blur
-    // passes, which become visible as contour bands over dark images. Running
-    // cards are few and short-lived, so paint their shared CPU-blurred image
-    // directly instead of rasterizing the blurred image into a card sprite.
+    // Use the CPU blur for previews to avoid resvg's box-blur banding on dark images.
     let sprites_allowed = !canvas_node.scene.has_blurred_images;
     let zoom_tier = sprite_tier_for_zoom(zoom);
-    // Above the tiers a card rests as direct paint. The finest sprite is still
-    // rasterized there as the gesture fallback: a raster scales on the GPU
-    // without touching a glyph, which a crowded view cannot afford per frame.
+    // Keep the finest sprite ready for crowded zoom gestures even above its normal range.
     let raster_tier = sprites_allowed.then(|| zoom_tier.unwrap_or(FINEST_SPRITE_TIER));
     let mut sprite = None;
     let mut awaiting_sprite = false;
@@ -598,9 +565,6 @@ pub fn paint_canvas_node(
     if let Some(raster_tier) = raster_tier {
         let fallback_tiers = [raster_tier, previous_tier];
         if phase.settled {
-            // A cold pinch must not enqueue hundreds of SVG raster jobs for
-            // tiers the user is only passing through, so rasterization waits
-            // for the settle; the settle task requests one redraw.
             let source = if canvas_node.sprite_image_is_initialized(raster_tier) {
                 canvas_node.sprite_image(raster_tier)
             } else if *sprite_source_budget > 0 {
@@ -611,15 +575,13 @@ pub fn paint_canvas_node(
                 None
             };
             let rendered = source.and_then(|image| {
-                sprite_cache.update(cx, |cache, cx| cache.load(image, window, cx))
+                sprite_cache.update_for_draw(cx, |cache, cx| cache.load(image, window, cx))
             });
             if rendered.is_some() {
                 canvas_node
                     .last_ready_sprite_tier
                     .store(raster_tier as u8, Ordering::Relaxed);
             } else {
-                // Rasterizing now, or past this frame's source budget and
-                // starting on one of the next few.
                 awaiting_sprite = true;
             }
             if zoom_tier.is_some() {
@@ -628,11 +590,7 @@ pub fn paint_canvas_node(
             }
         } else {
             sprite = ready_sprite(canvas_node, fallback_tiers, sprite_cache, cx);
-            // Above the tiers the sprite is scaled up, which blurs its text
-            // until the settle repaints it. Glyphs keep their layout at any
-            // zoom, so a view sparse enough to paint them every frame stays
-            // crisp through the gesture. A card whose images are still
-            // decoding keeps its sprite, so nothing blinks in.
+            // Prefer direct text at high zoom. Keep the sprite until every image is ready.
             if zoom_tier.is_none()
                 && phase.gesture_text
                 && sprite.is_some()
@@ -646,9 +604,7 @@ pub fn paint_canvas_node(
         Some(sprite) => {
             let _ = window.paint_image(bounds, bounds, px(20. * zoom).into(), sprite, 0, false);
             if zoom_tier.is_none() {
-                // The sprite carries the tiny thumbnails scaled well past
-                // their size. The display thumbnails were decoded at rest,
-                // so lay them over crisp; anything missing shows the sprite's.
+                // Overlay available display thumbnails and leave missing ones to the sprite.
                 paint_card_scene(
                     frame,
                     &canvas_node.scene,
@@ -744,17 +700,14 @@ fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
-/// Ease-out with a small overshoot, for a playful pop.
+/// Ease-out with a small overshoot.
 fn ease_out_back(t: f32) -> f32 {
     const C1: f32 = 1.70158;
     const C3: f32 = C1 + 1.;
     1. + C3 * (t - 1.).powi(3) + C1 * (t - 1.).powi(2)
 }
 
-/// Draws the hovered card's action bar in the same paint pass as the cards
-/// themselves. Painting it (rather than laying it out as elements) keeps it
-/// glued to the card during zoom: element layout re-rounds fractional sizes
-/// every frame and shimmers, painted quads and glyphs do not.
+/// Paint the toolbar with its card to avoid layout rounding during zoom.
 pub fn paint_node_toolbar(
     buttons: &[ToolbarButtonPaint],
     zoom: f32,
@@ -764,7 +717,6 @@ pub fn paint_node_toolbar(
     let (Some(first), Some(last)) = (buttons.first(), buttons.last()) else {
         return;
     };
-    // The bar fades in and rises a few pixels, led by the first button.
     let bar_progress = ease_out_cubic((first.appear * 1.6).min(1.));
     let rise = px((1. - bar_progress) * 6. * zoom);
     let pad = px(3. * zoom);
@@ -772,7 +724,6 @@ pub fn paint_node_toolbar(
         point(first.bounds.left() - pad, first.bounds.top() - pad + rise),
         point(last.bounds.right() + pad, last.bounds.bottom() + pad + rise),
     );
-    // A soft drop shadow lifts the bar off the canvas.
     window.paint_quad(
         fill(
             bar + point(px(0.), px(2. * zoom)),
@@ -824,7 +775,6 @@ pub fn paint_node_toolbar(
     }
 }
 
-/// The hovered action's name in a small label just above the bar.
 fn paint_toolbar_hint(
     button: &ToolbarButtonPaint,
     bar: Bounds<Pixels>,
@@ -835,8 +785,6 @@ fn paint_toolbar_hint(
     let width = (button.hint.chars().count() as f32 * 6.3 + 18.) * zoom;
     let height = 22. * zoom;
     let center_x = f32::from(button.bounds.center().x);
-    // Keep the label inside the bar's horizontal span so it never drifts far
-    // from the card at the edges.
     let left = (center_x - width / 2.)
         .min(f32::from(bar.right()) - width)
         .max(f32::from(bar.left()));
@@ -966,15 +914,7 @@ fn paint_card_scene(
     );
 }
 
-/// The file a direct paint shows for an image primitive, or `None` for any
-/// other primitive.
-///
-/// Past the sprite tiers this is the card's resting look, so it earns the
-/// thumbnail; the original takes over once even that is too small. Within the
-/// tiers direct painting is a transient stand-in until the sprite lands, and
-/// the tiny thumbnail avoids re-reading hundreds of MB of sidecars per tier
-/// crossing. Small frames (attachment rows, grid cells) never outgrow the tiny
-/// thumbnail at all.
+/// Use the small thumbnail until zoom or blur requires the larger one.
 fn direct_image_path(
     primitive: &CardPrimitive,
     zoom: f32,
@@ -1002,7 +942,6 @@ fn direct_image_path(
     )
 }
 
-/// Whether a direct paint of the scene would show every image right away.
 fn direct_images_are_decoded(
     scene: &CardScene,
     zoom: f32,
@@ -1042,7 +981,6 @@ fn paint_high_resolution_card_images(
         else {
             continue;
         };
-        // A blurred stand-in never benefits from more pixels.
         if *blurred
             || asset.original.as_ref() == asset.thumbnail.as_ref()
             || !image_needs_high_resolution(*bounds, zoom, scale_factor)
@@ -1066,8 +1004,6 @@ fn paint_high_resolution_card_images(
     }
 }
 
-/// Whether the tiny `s_` thumbnail already holds every pixel this frame shows,
-/// which makes the display thumbnail's four-times-larger decode pure waste.
 fn sprite_thumbnail_suffices(
     bounds: CardRect,
     fit: CardImageFit,
@@ -1084,8 +1020,6 @@ fn sprite_thumbnail_suffices(
         <= crate::storage::SPRITE_THUMBNAIL_MAX_DIMENSION as f32
 }
 
-/// Whether the thumbnail decode would be upscaled on screen, so the original
-/// should be painted over it.
 fn image_needs_high_resolution(bounds: CardRect, zoom: f32, scale_factor: f32) -> bool {
     bounds.width.max(bounds.height) * zoom * scale_factor > THUMBNAIL_DECODE_CAP as f32
 }
@@ -1194,8 +1128,7 @@ mod tests {
             |dash| dashes.push(dash),
         );
 
-        // The 7px dash covers the 4px first leg and 3px of the elbow; the
-        // 5px gap swallows the rest.
+        // The 7px dash spans the 4px first leg and 3px of the elbow.
         assert_eq!(
             dashes,
             vec![
@@ -1219,8 +1152,7 @@ mod tests {
         );
 
         assert!(dashes.len() <= 52, "walked {} dashes", dashes.len());
-        // Clipping does not shift the pattern: dashes still start on the 12px
-        // period measured from the connector's origin.
+        // Clipping must preserve the 12px period relative to the connector origin.
         let top = f32::from(dashes[1].origin.y);
         assert!(((top + 100_000.) % 12.).abs() < 0.05);
     }
@@ -1262,15 +1194,12 @@ mod tests {
         let mut zoom = 2.;
         while zoom >= 0.08 {
             let grid = dot_grid_metrics(0., 0., zoom);
-            // Never denser than the readable floor, and never coarser than one
-            // doubling past it (or the natural world spacing, when zoomed in).
             assert!(
                 grid.dot_gap >= GRID_MIN_SCREEN_GAP
                     && grid.dot_gap <= (GRID_GAP * zoom).max(GRID_MIN_SCREEN_GAP * 2.),
                 "zoom {zoom} produced a {}px dot spacing",
                 grid.dot_gap
             );
-            // A 1600x1000 viewport never needs more than a few dozen tiles.
             let tiles = (1600. / grid.tile_size).ceil() * (1000. / grid.tile_size).ceil();
             assert!(tiles <= 64., "zoom {zoom} needed {tiles} grid tiles");
             zoom *= 0.75;

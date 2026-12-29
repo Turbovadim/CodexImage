@@ -1,6 +1,3 @@
-//! Pure text helpers shared by the editor: grapheme and word boundaries,
-//! line ranges, UTF-16 offset conversion, and paste normalization.
-
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 

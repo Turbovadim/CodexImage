@@ -1,5 +1,4 @@
-//! The instructions handed to Codex: the standing image-generation contract,
-//! the per-node request, and the recovery prompt used to salvage a run.
+//! Generation, chat, and recovery prompts.
 
 use crate::model::{Board, BoardNode, CHAT_CONTEXT_TURNS, ChatRole, NodeStatus};
 use crate::storage::Repository;
@@ -24,13 +23,13 @@ Prompting the image tool:
 - When image files are provided, treat each by its stated role. For compositing, match lighting, perspective, and scale.
 - For edits, state invariants explicitly. Preserve identity aggressively when people are involved and preserve everything the request does not ask to change."#;
 
-/// The knobs of one generation run that the board itself does not carry.
+/// Per-run settings supplied separately from the board.
 pub struct RunOptions<'a> {
     /// Conditioning executable and directory, when same-run conditioning is on.
     pub conditioner: Option<(&'a Path, &'a Path)>,
-    /// How many earlier images of the card's chain travel as reference.
+    /// Number of earlier images to include as references.
     pub lineage_refs: usize,
-    /// This take's index among `takes` parallel takes of the same request.
+    /// Index among parallel takes of the same request.
     pub take: usize,
     pub takes: usize,
 }
@@ -118,9 +117,7 @@ pub fn build_node_prompt(
     sections.join("\n\n")
 }
 
-/// Images from earlier steps of the same chain. A branch taken from a close-up
-/// leaves Codex guessing at everything the crop hides, so the steps that did
-/// show it come along as identity reference.
+/// Earlier images preserve details hidden by a crop in the current branch.
 fn lineage_reference_section(
     repository: &Repository,
     board: &Board,
@@ -173,8 +170,7 @@ Hard rules:
 - Reply in plain text: no JSON, no markdown headings, no preamble such as "Certainly".
 - Be concrete and brief. For ideas, give a short numbered list of distinct one-line options. For a result that came out wrong, name the likely cause and the prompt change that fixes it. When the user asks for a prompt, write the prompt itself, ready to paste."#;
 
-/// The conversation about one card, with everything the card is made of so
-/// Codex can answer about this specific result rather than in the abstract.
+/// Build a chat prompt from the card and its transcript.
 pub fn build_chat_prompt(repository: &Repository, board: &Board, node: &BoardNode) -> String {
     let mut sections = vec![CHAT_PREAMBLE.to_owned()];
     let by_id: HashMap<_, _> = board
@@ -269,8 +265,7 @@ fn conditioning_command(executable: &Path, destination: &Path) -> String {
 
 #[cfg(target_os = "windows")]
 fn conditioning_command(executable: &Path, destination: &Path) -> String {
-    // Codex uses PowerShell on native Windows. The call operator is required
-    // when a quoted executable path contains spaces.
+    // PowerShell requires the call operator for a quoted executable path.
     format!(
         "& {} --condition-image '<RAW_GENERATED_PATH>' {}",
         powershell_quote(executable),
@@ -310,8 +305,7 @@ pub fn selection_recovery_prompt<'a>(
     lines.join("\n\n")
 }
 
-/// The prompts of `start` and its ancestors, oldest first, trimmed to what a
-/// history section can usefully carry.
+/// Trimmed prompts from the root through `start`, oldest first.
 fn prompt_chain(by_id: &HashMap<&str, &BoardNode>, start: Option<&str>) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = start.and_then(|id| by_id.get(id).copied());
@@ -414,9 +408,6 @@ mod tests {
         }
     }
 
-    /// A combined request tells Codex where every image comes from: the
-    /// parent chain as before, plus each merged chain numbered to match the
-    /// order of the image paths.
     #[test]
     fn combined_images_carry_every_chain_history() {
         let directory = tempfile::TempDir::new().unwrap();
@@ -507,8 +498,6 @@ mod tests {
         }
     }
 
-    /// A branch taken from a close-up carries the earlier full shots of its own
-    /// chain as reference, and never re-lists the image it is already editing.
     #[test]
     fn chain_references_carry_earlier_images_but_not_the_source() {
         let directory = tempfile::TempDir::new().unwrap();
@@ -539,7 +528,6 @@ mod tests {
 
         assert!(prompt.contains("Earlier images from this same chain"));
         assert!(prompt.contains("full.png — produced by the earlier step: prompt full"));
-        // The image being continued is named once, by the section that owns it.
         assert_eq!(prompt.matches("face.png").count(), 1);
 
         let off = build_node_prompt(&repository, &board, &board.nodes[2], &sources, options(0));

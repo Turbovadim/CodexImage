@@ -1,5 +1,4 @@
-//! Removes pixel-phase artifacts from generated images. Raw generations are
-//! always kept separately; conditioned copies are used for display and edits.
+//! Detect and correct repeating pixel-phase artifacts in generated images.
 
 use anyhow::{Context, Result, bail};
 use image::{ColorType, DynamicImage, ImageBuffer, ImageFormat, Rgba, RgbaImage};
@@ -13,19 +12,16 @@ use std::path::{Path, PathBuf};
 const STRENGTH_ENV: &str = "CODEXIMAGE_REINGEST_CONDITIONING";
 const MIN_SIGNAL_RMS: f64 = 0.12;
 const MAX_SIGNAL_RMS: f64 = 2.0;
-/// Independent groups of tiles must agree on the pattern's shape. A fold of
-/// random detail also has energy, but does not repeat across the two groups.
+/// Independent tile groups must agree to distinguish a pattern from random detail.
 const MIN_PATTERN_CORRELATION: f64 = 0.5;
 // Local peaks can exceed the image-wide RMS by several times.
 const MAX_PHASE_CORRECTION: f64 = 8.0;
-/// The artifact is mostly a 2x2 lattice with weaker 4x4 and 8x8 components.
-/// Longer periods exist but are too noisy to measure from a single image.
+/// The dominant period is 2 pixels. Weaker components repeat every 4 or 8 pixels.
 const PERIOD: usize = 8;
-/// Edge length of the square the local artifact strength is measured over.
+/// Tile edge length in pixels.
 const TILE: usize = 16;
 const MAX_GAIN: f64 = 3.0;
-/// A high-pass response beyond this is a hard edge, many times stronger than
-/// the artifact. Left in, a few straight edges pass for a pattern.
+/// Reject strong edges that could be mistaken for a repeating pattern.
 const MAX_RESIDUAL: f64 = 32.0;
 
 type PhasePattern = [[[f64; 3]; PERIOD]; PERIOD];
@@ -36,9 +32,8 @@ pub(crate) fn enabled() -> bool {
     conditioning_strength(env::var(STRENGTH_ENV).ok().as_deref()) > 0.0
 }
 
-/// Returns paths suitable for a generation prompt. A source with a measurable
-/// repeating phase artifact is copied into `directory` as a corrected 16-bit PNG;
-/// clean, unsupported, or unreadable sources continue using their originals.
+/// Write corrected 16-bit PNGs to `directory` and return their paths.
+/// Keep original paths for clean, unsupported, or unreadable inputs.
 pub fn prepare_source_images(sources: &[PathBuf], directory: &Path) -> Vec<PathBuf> {
     let strength = conditioning_strength(env::var(STRENGTH_ENV).ok().as_deref());
     if strength == 0.0 || sources.is_empty() || fs::create_dir_all(directory).is_err() {
@@ -71,8 +66,7 @@ fn conditioning_strength(value: Option<&str>) -> f64 {
 }
 
 fn condition_source(source: &Path, destination: &Path, strength: f64) -> Result<bool> {
-    // Already-conditioned images are 16-bit, which the detector never touches;
-    // the header says so without decoding the pixels.
+    // Skip 16-bit conditioned images without decoding them.
     if strength == 0.0 || !is_eight_bit(source) {
         return Ok(false);
     }
@@ -84,8 +78,7 @@ fn condition_source(source: &Path, destination: &Path, strength: f64) -> Result<
     Ok(true)
 }
 
-/// Writes a conditioned PNG only when the configured artifact detector fires.
-/// Storage uses the boolean to preserve clean files byte-for-byte.
+/// Return true only when the detector triggers and a conditioned PNG is written.
 pub(crate) fn condition_generated_image(source: &Path, destination: &Path) -> Result<bool> {
     condition_source(
         source,
@@ -94,9 +87,7 @@ pub(crate) fn condition_generated_image(source: &Path, destination: &Path) -> Re
     )
 }
 
-/// Synchronously writes a PNG that is safe to use as a later image input in
-/// the same Codex run. A clean source is losslessly converted to PNG so the
-/// caller can always use `destination`; generated originals are never changed.
+/// Write a PNG for reuse within the same run, converting clean sources losslessly.
 pub fn condition_image_for_reingestion(source: &Path, destination: &Path) -> Result<bool> {
     let decoded = decode_source(source)?;
     let strength = conditioning_strength(env::var(STRENGTH_ENV).ok().as_deref());
@@ -106,9 +97,8 @@ pub fn condition_image_for_reingestion(source: &Path, destination: &Path) -> Res
     Ok(applied)
 }
 
-/// Runs the `--condition-image <source> <destination>` command line shared by
-/// the app binary and the Windows console helper. Returns `false` when the
-/// arguments are not a conditioning invocation.
+/// Handle `--condition-image <source> <destination>` in either binary.
+/// Return `false` for unrelated invocations.
 pub fn run_condition_image_cli(mut arguments: impl Iterator<Item = OsString>) -> Result<bool> {
     if arguments.next().as_deref() != Some(OsStr::new("--condition-image")) {
         return Ok(false);
@@ -123,8 +113,7 @@ pub fn run_condition_image_cli(mut arguments: impl Iterator<Item = OsString>) ->
     Ok(true)
 }
 
-/// Whether the header reports 8-bit channels. An unreadable header counts as
-/// 8-bit so the decode that follows reports the real error.
+/// Treat unreadable headers as 8-bit so the decoder reports the underlying error.
 fn is_eight_bit(source: &Path) -> bool {
     use image::ImageDecoder;
     image::ImageReader::open(source)
@@ -154,8 +143,7 @@ fn conditioned_image(decoded: &DynamicImage, strength: f64) -> Option<DynamicIma
         return None;
     }
 
-    // Generated PNGs are normally RGBA8. Borrow that buffer for detection so
-    // clean images do not pay for a full-resolution copy that is thrown away.
+    // Borrow RGBA8 pixels to avoid copying clean images.
     let image = match decoded {
         DynamicImage::ImageRgba8(image) => Cow::Borrowed(image),
         _ => Cow::Owned(decoded.to_rgba8()),
@@ -180,21 +168,17 @@ fn save_png(image: &DynamicImage, destination: &Path) -> Result<()> {
         })
 }
 
-/// The repeating pattern averaged over the whole image, and how strongly each
-/// part of the image carries it. The strength grows with local detail and is
-/// near zero in flat areas, so a single image-wide subtraction leaves the
-/// pattern in busy areas and prints its inverse into flat ones.
+/// Local strength varies with detail. A uniform correction would introduce
+/// an inverse pattern in flat areas.
 struct PhaseArtifact {
     pattern: PatternParts,
     gains: GainField,
 }
 
-/// The image-wide pattern, split by how each part behaves across the image.
 #[derive(Default)]
 struct PatternParts {
     detail: PatternBand,
-    /// The four-pixel component can remain constant as local detail changes,
-    /// so it gets its own strength estimate.
+    /// The four-pixel component can vary independently of local detail.
     period_four: PatternBand,
 }
 
@@ -207,8 +191,7 @@ struct PatternBand {
 }
 
 impl PatternParts {
-    /// Takes the fold apart by spatial frequency. The 3x3 high-pass passes
-    /// only a known fraction of the longer periods, which is divided back out.
+    /// Separate frequency bands and compensate for attenuation by the 3x3 high-pass filter.
     fn split(fold: &PhasePattern) -> Self {
         let mut parts = Self::default();
         let angle = |frequency: (usize, usize), x: usize, y: usize| {
@@ -383,15 +366,11 @@ fn patterns_agree(first: &PhasePattern, second: &PhasePattern) -> bool {
     energy > f64::EPSILON && dot(first, second) / energy.sqrt() >= MIN_PATTERN_CORRELATION
 }
 
-/// Measures the repeating component after a small Gaussian high-pass. Real
-/// image structure averages away across the pixel phases; the output artifact
-/// remains coherent. Independent tile groups must agree, and the image-wide
-/// strength must be in the range the artifact produces.
+/// The high-pass pattern must agree across independent tile groups
+/// and fall within the expected range of amplitudes.
 fn detect_phase_artifact(image: &RgbaImage) -> Option<PhaseArtifact> {
     let initial = estimate_phase_artifact(image, None)?;
-    // The pattern pushes some real edges across the rejection threshold on
-    // one pixel phase more than another, biasing the first estimate. Refit
-    // from the original pixels with an edge mask that accounts for it.
+    // Refit with a corrected edge mask to avoid rejecting one phase more often.
     Some(estimate_phase_artifact(image, Some(&initial)).unwrap_or(initial))
 }
 
@@ -548,7 +527,6 @@ mod tests {
 
     #[test]
     fn hard_edges_are_not_mistaken_for_the_pattern() {
-        // Stripe edges land on every pixel phase, which averages to a pattern.
         let image = RgbaImage::from_fn(256, 256, |x, _| {
             let value = if (x / 37) % 2 == 0 { 30 } else { 220 };
             Rgba([value, value, value, 255])
@@ -579,7 +557,6 @@ mod tests {
 
     #[test]
     fn conditioning_removes_two_four_and_eight_pixel_patterns() {
-        // Odd dimensions and shifted phases also exercise partial edge tiles.
         for (period, (dx, dy)) in [2, 4, 8]
             .into_iter()
             .flat_map(|period| [(1, 0), (0, 1), (1, 1)].map(|direction| (period, direction)))
@@ -713,7 +690,6 @@ mod tests {
         });
         let artifact = detect_phase_artifact(&image).expect("subtle pattern in the left half");
         let conditioned = subtract_phase_artifact(&image, &artifact, 1.0);
-        // The strong texture has no residuals that pass the edge threshold.
         for y in 0..image.height() {
             for x in 160..image.width() {
                 assert_eq!(
@@ -837,7 +813,6 @@ mod tests {
 
     #[test]
     fn conditioning_follows_the_local_pattern_strength() {
-        // The right quarter is clean; the rest carries the pattern.
         let image = RgbaImage::from_fn(512, 64, |x, y| {
             let offset = match (x < 384, y % 2, x % 2) {
                 (true, 0, 0) => 1,

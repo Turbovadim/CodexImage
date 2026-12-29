@@ -1,8 +1,4 @@
-//! A small embedded icon set served to GPUI's `svg()` element.
-//!
-//! Icons are 24×24 stroke glyphs in the style of Lucide (ISC licence). GPUI
-//! paints an SVG as a coverage mask and tints it with the element's text
-//! colour, so the stroke colour in the source does not matter.
+//! 24×24 stroke icons in the style of Lucide (ISC licence). GPUI tints the SVG mask with the text colour.
 
 use anyhow::Result;
 use gpui::{AssetSource, SharedString, Svg, prelude::*, px, svg};
@@ -168,18 +164,14 @@ impl Icon {
     }
 }
 
-/// An icon element sized to `size` pixels. Callers set its colour with
-/// `text_color` (and `group_hover` to follow a parent button's hover).
 pub fn icon(icon: Icon, size: f32) -> Svg {
     svg().path(icon.path()).size(px(size)).flex_none()
 }
 
-/// Serves the embedded icons; every other path is reported as missing.
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        // The arrow on the filled send button reads better slightly bolder.
         Ok(Icon::ALL
             .into_iter()
             .find(|icon| icon.path() == path)

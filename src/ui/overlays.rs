@@ -1,8 +1,4 @@
-//! Everything layered over the canvas: the board switcher, the gallery, the
-//! prompt and rename modals, the quit confirmation, and toasts.
-
-use super::app::AppView;
-use super::app::{NodeEdit, Overlay};
+use super::app::{AppView, NodeEdit, Overlay};
 use super::composer::{attachment_thumb, chip};
 use super::dialog::{
     ButtonKind, button, field, footer, header, hint, panel, present, scrim, title,
@@ -20,15 +16,14 @@ use gpui::{
     ObjectFit, Role, SharedString, StyledImage, WeakEntity, Window, div, ease_out_quint, img, list,
     prelude::*, px,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// Entrance timing of rows in the boards dropdown, in seconds.
+/// Board row animation durations in seconds.
 const BOARD_ROW_APPEAR: f32 = 0.22;
 const BOARD_ROW_STAGGER: f32 = 0.03;
-/// Rows past this one share the last delay, so long lists open promptly.
 const BOARD_ROW_STAGGER_LIMIT: usize = 8;
-/// How long the boards dropdown takes to fold away after closing.
 pub(super) const BOARDS_EXIT: Duration = Duration::from_millis(150);
 
 pub(super) struct Toast {
@@ -38,21 +33,15 @@ pub(super) struct Toast {
     pub(super) serial: u64,
 }
 
-/// One board-switcher row, resolved when the switcher opens. Building these
-/// walks every node of every board and clones its title, which is far too much
-/// to repeat per frame.
 pub(super) struct BoardRow {
     summary: BoardSummary,
-    /// The lower-cased title, so filtering never re-cases every title.
     search_key: String,
     thumbnail: Option<PathBuf>,
 }
 
 impl BoardRow {
     pub(super) fn new(summary: BoardSummary, repository: &crate::storage::Repository) -> Self {
-        // Resolved against the summary's own board. The switcher lists boards
-        // that are not open, and the view's image assets only cover the open
-        // one, so asking it would leave every other row's thumbnail blank.
+        // The open board's asset map cannot resolve other boards' images.
         let thumbnail = summary.last_image.as_deref().and_then(|url| {
             repository
                 .sprite_thumbnail_path(&summary.id, url)
@@ -74,13 +63,9 @@ impl BoardRow {
 
 struct GalleryImage {
     url: String,
-    /// The 320 px sprite thumbnail: the 148 px tile never needs more, and a
-    /// scroll through hundreds of images stays inside the decode budget.
-    thumbnail: PathBuf,
+    thumbnail: Arc<Path>,
 }
 
-/// Immutable gallery presentation data. Keeping only what the row paints
-/// avoids duplicating node attempts, logs, labels, and source images.
 pub(super) struct GalleryRow {
     node_id: String,
     prompt: SharedString,
@@ -114,13 +99,13 @@ impl GalleryRow {
                         )
                     }
                     .into(),
-                    indent: depth as f32 * 18.,
+                    indent: depth.min(8) as f32 * 18.,
                     images: node
                         .images
                         .iter()
                         .map(|url| GalleryImage {
                             url: url.clone(),
-                            thumbnail: view.sprite_image_path(url),
+                            thumbnail: view.image_asset(url).sprite,
                         })
                         .collect(),
                 }
@@ -262,8 +247,6 @@ impl AppView {
         undo: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        // Confirmations get out of the way quickly; anything the user may want to
-        // read or act on stays long enough to be useful.
         let lifetime = match (error, undo.is_some()) {
             (_, true) => 20,
             (true, _) => 14,
@@ -381,7 +364,7 @@ impl AppView {
         }
         let submitted_prompt = prompt.clone();
         let submitted_node = node_id.clone();
-        let submitted_board = self.board_id.clone();
+        let submitted_board = self.board_id().ok().map(str::to_owned);
         self.submit_node_action(
             window,
             cx,
@@ -389,9 +372,8 @@ impl AppView {
                 engine.regenerate(&board_id, &node_id, Some(prompt), None, Some(attachments))
             },
             move |view, window, cx| {
-                // Close the editor only if it still shows the prompt that was
-                // submitted; the user may have moved on while it ran.
-                if view.board_id == submitted_board
+                // A later edit may have replaced the submitted draft.
+                if view.board_id().ok() == submitted_board.as_deref()
                     && matches!(&view.overlay, Overlay::EditNode(edit) if edit.node_id == submitted_node)
                     && view.modal_input.read(cx).content().trim() == submitted_prompt
                 {
@@ -419,15 +401,27 @@ impl AppView {
         cx.notify();
     }
 
-    /// The boards dropdown. While `exiting` it plays its closing animation:
-    /// it lets clicks through and its buttons do nothing.
+    fn delete_board(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.armed_board_delete = None;
+        if let Err(error) = self.engine.delete_board(id) {
+            self.show_error(error, cx);
+            return;
+        }
+        if self.board_id().ok() == Some(id) {
+            self.switch_board(self.engine.repository().most_recent_board(), window, cx);
+        } else {
+            self.refresh_overlay_data(cx);
+        }
+    }
+
+    /// The dropdown ignores clicks during its exit animation.
     pub(super) fn render_boards(
         &self,
         window: &Window,
         exiting: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = self.search_input.read(cx).content().to_lowercase();
+        let query = self.search_input.read(cx).content().trim().to_lowercase();
         let width = 400.;
         let mut list = div()
             .id("board-list")
@@ -437,17 +431,27 @@ impl AppView {
             .overflow_y_scroll()
             .px_2()
             .pb_2();
-        for (row_index, row) in self
+        let mut rows = self
             .board_rows
             .iter()
             .filter(|row| row.search_key.contains(&query))
-            .enumerate()
-        {
+            .peekable();
+        if rows.peek().is_none() && !self.board_rows.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_sm()
+                    .text_color(theme::dim())
+                    .child("No boards match your search."),
+            );
+        }
+        for (row_index, row) in rows.enumerate() {
             let summary = &row.summary;
             let id = summary.id.clone();
             let rename_id = summary.id.clone();
             let delete_id = summary.id.clone();
-            let active = self.board_id.as_deref() == Some(summary.id.as_str());
+            let active = self.board_id().ok() == Some(summary.id.as_str());
             let armed = self.armed_board_delete.as_deref() == Some(summary.id.as_str());
             let mut thumbnail = div()
                 .size(px(34.))
@@ -467,7 +471,6 @@ impl AppView {
                     .object_fit(ObjectFit::Cover)
                     .into_any_element();
             }
-            // Rows cascade in: each starts a little after the one above it.
             let delay = row_index.min(BOARD_ROW_STAGGER_LIMIT) as f32 * BOARD_ROW_STAGGER;
             let total = delay + BOARD_ROW_APPEAR;
             list = list.child(
@@ -527,7 +530,6 @@ impl AppView {
                             .text_xs()
                             .text_color(theme::faint())
                             .cursor_pointer()
-                            // Row actions stay out of the way until the row is hovered.
                             .invisible()
                             .group_hover("board-row", |style| style.visible())
                             .hover(|style| style.bg(theme::hover()).text_color(theme::ink()))
@@ -581,37 +583,14 @@ impl AppView {
                                 "Delete this board"
                             }))
                             .when(armed, |button| button.bg(theme::danger().opacity(0.16)))
-                            .child(if armed { "Sure?" } else { "Delete" })
+                            .child(if armed { "Confirm" } else { "Delete" })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !matches!(this.overlay, Overlay::Boards) {
                                     return;
                                 }
                                 cx.stop_propagation();
                                 if this.armed_board_delete.as_deref() == Some(&delete_id) {
-                                    match this.engine.delete_board(&delete_id) {
-                                        Ok(()) => {
-                                            this.clear_render_caches(window, cx);
-                                            let next = this
-                                                .engine
-                                                .repository()
-                                                .summaries()
-                                                .first()
-                                                .map(|summary| summary.id.clone());
-                                            this.board_id = next.clone();
-                                            this.board = next.as_deref().and_then(|id| {
-                                                this.engine.repository().board_snapshot(id)
-                                            });
-                                            this.armed_board_delete = None;
-                                            // The selected board changed
-                                            // synchronously, so the queued
-                                            // repository event will see the
-                                            // same Arc and skip a refresh.
-                                            this.reset_image_metadata();
-                                            this.refresh_image_metadata(cx);
-                                            this.refresh_layout(cx);
-                                        }
-                                        Err(error) => this.show_error(error, cx),
-                                    }
+                                    this.delete_board(&delete_id, window, cx);
                                 } else {
                                     this.armed_board_delete = Some(delete_id.clone());
                                 }
@@ -683,8 +662,6 @@ impl AppView {
                         }
                     })),
             )
-            // Drops open from the board button: fade in while sliding down,
-            // and folds back up the same way when closing.
             .with_animation(
                 if exiting {
                     "boards-popover-exit"
@@ -743,7 +720,7 @@ impl AppView {
                     .border_b_1()
                     .border_color(theme::line())
                     .px_6()
-                    // The window's traffic lights sit over this corner.
+                    // Reserve space for macOS window controls.
                     .when(cfg!(target_os = "macos"), |header| header.pl(px(88.)))
                     .py_4()
                     .flex()
@@ -801,8 +778,6 @@ impl AppView {
             .into_any_element()
     }
 
-    /// The prompt editor's reference images: stored ones first, then files
-    /// added while editing, each removable. `None` while there are none.
     fn render_edit_attachments(&self, edit: &NodeEdit, cx: &mut Context<Self>) -> Option<Div> {
         if edit.kept.is_empty() && edit.added.is_empty() {
             return None;
@@ -811,7 +786,7 @@ impl AppView {
         for (index, url) in edit.kept.iter().enumerate() {
             strip = strip.child(attachment_thumb(
                 format!("remove-kept-attachment-{index}"),
-                self.display_image_path(url, false),
+                self.image_asset(url).thumbnail,
                 true,
                 cx.listener(move |this, _, _, cx| {
                     if let Overlay::EditNode(edit) = &mut this.overlay
@@ -929,8 +904,6 @@ impl AppView {
         present(scrim("rename-board-overlay"), panel)
     }
 
-    /// The full text and error message of one node, shown when its truncated
-    /// status line is clicked.
     pub(super) fn render_node_text(&self, node_id: &str, cx: &mut Context<Self>) -> AnyElement {
         let node = self.node(node_id);
         let error = node
@@ -939,8 +912,7 @@ impl AppView {
         let text = node
             .map(|node| node.text.clone())
             .filter(|text| !text.is_empty())
-            // The card would only offer this popup for one of the two, but a
-            // stale click can race a refresh; degrade to a placeholder.
+            // The node may have changed since the click.
             .or_else(|| error.is_none().then(|| "No message was recorded.".into()));
         let copy = text.clone().map(|copy_text| {
             chip("copy-message", Icon::Copies, "Copy", true)
@@ -987,7 +959,7 @@ impl AppView {
                     .text_sm()
                     .text_color(theme::dim())
                     .child(format!(
-                        "{running} Quitting stops them; images already received are kept."
+                        "{running} Quitting stops generation and keeps any images already received."
                     )),
             )
             .child(
@@ -998,12 +970,8 @@ impl AppView {
                         ),
                     )
                     .child(
-                        button("terminate-quit", "Stop and quit", ButtonKind::Danger).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.engine.stop_all_for_quit();
-                                cx.quit();
-                            }),
-                        ),
+                        button("terminate-quit", "Stop and quit", ButtonKind::Danger)
+                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
                     ),
             );
         present(scrim("quit-confirm-overlay"), panel)
@@ -1099,5 +1067,40 @@ impl AppView {
                 })),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::test_support::test_window;
+    use gpui::TestAppContext;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn deleting_another_board_preserves_the_active_canvas(cx: &mut TestAppContext) {
+        let (_directory, handle) = test_window(cx);
+        handle
+            .update(cx, |view, window, cx| {
+                let repository = view.engine.repository();
+                let other = repository.create_board().unwrap();
+                let next = repository.create_board().unwrap();
+                let scene = view.canvas_scene.clone();
+                view.zoom = 1.5;
+                view.hovered_node = Some("node".into());
+                view.delete_board(&other.id, window, cx);
+                assert_eq!(view.board_id().unwrap(), "board");
+                assert!(Arc::ptr_eq(&scene, &view.canvas_scene));
+                assert_eq!(view.zoom, 1.5);
+                assert!(repository.board_snapshot(&other.id).is_none());
+
+                view.delete_board("board", window, cx);
+                assert_eq!(view.board_id().unwrap(), next.id);
+                assert!(view.hovered_node.is_none());
+                assert!(view.canvas_nodes.is_empty());
+                assert_eq!(view.zoom, 1.);
+                view.delete_board(&next.id, window, cx);
+                assert!(view.board.is_none());
+            })
+            .unwrap();
     }
 }

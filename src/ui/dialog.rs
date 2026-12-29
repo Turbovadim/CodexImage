@@ -1,6 +1,3 @@
-//! The frame every modal dialog shares: scrim, panel, header and footer, plus
-//! the buttons, fields, and segmented controls that go inside one.
-
 use super::app::AppView;
 use super::icons::{Icon, icon};
 use super::input::TextInput;
@@ -21,8 +18,6 @@ pub(super) enum ButtonKind {
     Danger,
 }
 
-/// The dimmed backdrop a dialog sits on. Callers add their own click or drop
-/// handling, then hand it to [`present`] together with the panel.
 pub(super) fn scrim(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -57,8 +52,6 @@ pub(super) fn panel(id: &'static str, label: impl Into<SharedString>, width: f32
         .occlude()
 }
 
-/// Puts `panel` on `scrim`: the backdrop fades in while the panel settles up
-/// into place.
 pub(super) fn present(scrim: Stateful<Div>, panel: Stateful<Div>) -> AnyElement {
     scrim
         .child(panel.with_animation(
@@ -81,8 +74,6 @@ pub(super) fn title(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// The dialog's top bar: `lead` on the left, an optional action, and the
-/// close button every dialog ends with.
 pub(super) fn header(
     lead: impl IntoElement,
     action: Option<AnyElement>,
@@ -120,8 +111,6 @@ pub(super) fn header(
         )
 }
 
-/// The dialog's bottom bar. Children line up on the right; a [`hint`] takes
-/// the remaining space on the left.
 pub(super) fn footer() -> Div {
     div()
         .flex_none()
@@ -194,7 +183,6 @@ pub(super) fn button(
     }
 }
 
-/// A text input in its box, outlined in the accent colour while focused.
 pub(super) fn field(input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
     let focused = input.focus_handle(cx).is_focused(window);
     div()
@@ -211,7 +199,6 @@ pub(super) fn field(input: &Entity<TextInput>, window: &Window, cx: &App) -> Div
         .child(input.clone())
 }
 
-/// The track of a segmented control; fill it with [`segment`]s.
 pub(super) fn segmented() -> Div {
     div()
         .flex()

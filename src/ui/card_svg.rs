@@ -1,5 +1,4 @@
-//! Encodes a card scene as an SVG sprite so the canvas can blit one image per
-//! card instead of replaying every primitive at low zoom.
+//! SVG sprite encoding for low-zoom cards.
 
 use super::card_scene::{CardImageFit, CardPrimitive, CardScene, MIN_LEGIBLE_FONT_SIZE};
 use super::theme::{CARD_FONT_ASCENT, CARD_FONT_DESCENT, CARD_FONT_SVG_FAMILIES};
@@ -7,9 +6,7 @@ use crate::layout::CARD_WIDTH;
 use gpui::TextAlign;
 use std::fmt::Write as _;
 
-/// How a line of illegibly small text is drawn as a bar: the average advance
-/// and x-height of the card face in ems, and the share of that box its glyphs
-/// actually ink.
+/// Approximate glyph advance and x-height in ems, plus ink coverage for text placeholders.
 const GREEKED_CHARACTER_WIDTH: f32 = 0.5;
 const GREEKED_X_HEIGHT: f32 = 0.52;
 const GREEKED_INK: f32 = 0.4;
@@ -68,15 +65,11 @@ pub fn card_scene_svg(scene: &CardScene, rendered_width: f32) -> String {
                     TextAlign::Center => ("middle", bounds.x + bounds.width / 2.),
                     TextAlign::Right => ("end", bounds.x + bounds.width),
                 };
-                // The same baseline placement as GPUI's line painter.
                 let baseline = bounds.y
                     + (line_height - (CARD_FONT_ASCENT + CARD_FONT_DESCENT) * font_size) * 0.5
                     + CARD_FONT_ASCENT * font_size;
                 let (fill, opacity) = color.svg();
-                // A tier rests at or below its own scale, so text the painter
-                // would skip here is illegible everywhere the sprite is shown.
-                // Resolving a face for it is most of a small sprite's cost, so
-                // a bar over the line's x-height stands in for the smear.
+                // Below the legibility threshold, use a bar to avoid resolving a font for each line.
                 if font_size * scale < MIN_LEGIBLE_FONT_SIZE {
                     let width = (text.trim_end().chars().count() as f32
                         * font_size
@@ -123,9 +116,7 @@ pub fn card_scene_svg(scene: &CardScene, rendered_width: f32) -> String {
                 radius,
                 blurred,
             } => {
-                // Sprites rasterize at 2x their nominal width, so even the
-                // largest tier shows the media at ~340 px: the tiny thumbnail
-                // is enough for every tier.
+                // At 2× rasterization the largest tier needs only a 340px thumbnail.
                 let href = &asset.sprite;
                 if href.as_os_str().is_empty() {
                     continue;
@@ -215,8 +206,6 @@ mod tests {
             let svg = card_scene_svg(&scene, width);
             assert!(svg.contains("viewBox=\"0 0 340 510\""));
             assert!(svg.contains(&format!("width=\"{width}\"")));
-            // Text survives only in the tiers that show it at a legible size;
-            // below that a bar keeps its place.
             let legible = 14. * width / CARD_WIDTH >= super::MIN_LEGIBLE_FONT_SIZE;
             assert_eq!(
                 svg.contains("A &lt;stable&gt; &amp; exact card"),
@@ -227,8 +216,6 @@ mod tests {
         }
     }
 
-    /// The painted card and its SVG sprite have to agree on colour, and the
-    /// SVG side is the one that has to spell it out as text.
     #[test]
     fn the_sprite_encodes_the_same_palette_the_painter_uses() {
         use crate::ui::theme;
@@ -268,9 +255,7 @@ mod tests {
         assert_eq!(CardColor::Accent45.hsla(), theme::accent().opacity(0.45));
     }
 
-    /// The sprite face must resolve and actually draw. resvg resolves macOS's
-    /// system font yet renders nothing from it, and an unknown family
-    /// silently becomes a fallback face, so both failure modes are checked.
+    /// resvg can resolve the macOS system font but still render blank glyphs.
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn sprite_text_renders_ink_in_a_resolved_face(cx: &mut gpui::TestAppContext) {
@@ -325,7 +310,6 @@ mod tests {
         assert!(svg.contains("feGaussianBlur"));
         assert!(svg.contains("filter=\"url(#blur-0)\""));
 
-        // Every tier embeds the tiny thumbnail.
         for width in CARD_SPRITE_WIDTHS {
             let svg = card_scene_svg(&scene, width);
             assert!(svg.contains("/images/small.png"), "tier {width}");
